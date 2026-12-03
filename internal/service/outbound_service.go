@@ -32,16 +32,22 @@ func NewOutboundService(db *gorm.DB, cfg *config.Config) *OutboundService {
 	return &OutboundService{db: db, cfg: cfg}
 }
 
-func (s *OutboundService) List() (*dto.OutboundListResponse, error) {
+func (s *OutboundService) List(p dto.Pagination) (*dto.OutboundListResponse, error) {
+	tx := s.db.Model(&models.Outbound{}).Order("priority DESC, created_at DESC")
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to fetch outbounds", err)
+	}
 	var outbounds []models.Outbound
-	if err := s.db.Order("priority DESC, created_at DESC").Find(&outbounds).Error; err != nil {
+	if err := applyPagination(tx, p).Find(&outbounds).Error; err != nil {
 		return nil, NewInternalError("Failed to fetch outbounds", err)
 	}
 	dtos := make([]dto.OutboundDTO, len(outbounds))
 	for i, o := range outbounds {
 		dtos[i] = toOutboundDTO(o)
 	}
-	return &dto.OutboundListResponse{Outbounds: dtos, Total: len(dtos)}, nil
+	page, pageSize := pagedResponse(p, total)
+	return &dto.OutboundListResponse{Outbounds: dtos, Total: int(total), Page: page, PageSize: pageSize}, nil
 }
 
 func (s *OutboundService) Get(id string) (*dto.OutboundDTO, error) {

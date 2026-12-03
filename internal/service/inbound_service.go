@@ -25,9 +25,14 @@ func NewInboundService(db *gorm.DB, cfg *config.Config, nginxGen *nginx.ConfigGe
 	return &InboundService{db: db, cfg: cfg, nginxGen: nginxGen}
 }
 
-func (s *InboundService) List() (*dto.InboundListResponse, error) {
+func (s *InboundService) List(p dto.Pagination) (*dto.InboundListResponse, error) {
+	tx := s.db.Model(&models.Inbound{}).Preload("Domain").Order("created_at DESC")
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to fetch inbounds", err)
+	}
 	var inbounds []models.Inbound
-	if err := s.db.Preload("Domain").Order("created_at DESC").Find(&inbounds).Error; err != nil {
+	if err := applyPagination(tx, p).Find(&inbounds).Error; err != nil {
 		return nil, NewInternalError("Failed to fetch inbounds", err)
 	}
 
@@ -36,7 +41,8 @@ func (s *InboundService) List() (*dto.InboundListResponse, error) {
 	for i, inb := range inbounds {
 		dtos[i] = toInboundDTO(inb, socketDir)
 	}
-	return &dto.InboundListResponse{Inbounds: dtos, Total: len(dtos)}, nil
+	page, pageSize := pagedResponse(p, total)
+	return &dto.InboundListResponse{Inbounds: dtos, Total: int(total), Page: page, PageSize: pageSize}, nil
 }
 
 func (s *InboundService) Get(id string) (*dto.InboundDTO, error) {

@@ -151,14 +151,19 @@ func (s *WireGuardService) UpdateServerConfig(req dto.UpdateWGServerRequest) (*d
 	return &dto, nil
 }
 
-func (s *WireGuardService) ListPeers() (*dto.WGPeerListResponse, error) {
+func (s *WireGuardService) ListPeers(p dto.Pagination) (*dto.WGPeerListResponse, error) {
 	serverCfg, err := models.GetWGServerConfig(s.db)
 	if err != nil {
 		return nil, NewInternalError("Failed to load WireGuard server config", err)
 	}
 
+	tx := s.db.Model(&models.WGPeer{}).Order("id ASC")
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to load WireGuard peers", err)
+	}
 	var peers []models.WGPeer
-	if err := s.db.Order("id ASC").Find(&peers).Error; err != nil {
+	if err := applyPagination(tx, p).Find(&peers).Error; err != nil {
 		return nil, NewInternalError("Failed to load WireGuard peers", err)
 	}
 
@@ -168,10 +173,13 @@ func (s *WireGuardService) ListPeers() (*dto.WGPeerListResponse, error) {
 		dtos[i] = toWGPeerDTO(p, stats)
 	}
 
+	page, pageSize := pagedResponse(p, total)
 	return &dto.WGPeerListResponse{
 		Peers:           dtos,
 		NextAvailableIP: models.GetNextAvailableIP(s.db, serverCfg.Address),
-		Total:           len(dtos),
+		Total:           int(total),
+		Page:            page,
+		PageSize:        pageSize,
 	}, nil
 }
 

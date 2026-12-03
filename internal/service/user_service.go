@@ -21,15 +21,19 @@ func NewUserService(db *gorm.DB) *UserService {
 	return &UserService{db: db}
 }
 
-func (s *UserService) List(query string) (*dto.UserListResponse, error) {
-	var users []models.User
-	tx := s.db.Order("created_at DESC")
+func (s *UserService) List(query string, p dto.Pagination) (*dto.UserListResponse, error) {
+	tx := s.db.Model(&models.User{}).Order("created_at DESC")
 	q := strings.TrimSpace(query)
 	if q != "" {
 		like := "%" + q + "%"
 		tx = tx.Where("name LIKE ? OR email LIKE ?", like, like)
 	}
-	if err := tx.Find(&users).Error; err != nil {
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to list users", err)
+	}
+	var users []models.User
+	if err := applyPagination(tx, p).Find(&users).Error; err != nil {
 		return nil, NewInternalError("Failed to list users", err)
 	}
 
@@ -42,7 +46,8 @@ func (s *UserService) List(query string) (*dto.UserListResponse, error) {
 		dtos[i] = toUserDTO(u, subPrefix, subDomain, publicHost)
 	}
 
-	return &dto.UserListResponse{Users: dtos, Total: len(dtos)}, nil
+	page, pageSize := pagedResponse(p, total)
+	return &dto.UserListResponse{Users: dtos, Total: int(total), Page: page, PageSize: pageSize}, nil
 }
 
 func (s *UserService) Get(id string) (*dto.UserDTO, error) {

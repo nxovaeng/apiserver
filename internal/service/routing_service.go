@@ -21,16 +21,22 @@ func NewRoutingService(db *gorm.DB, cfg *config.Config) *RoutingService {
 	return &RoutingService{db: db, cfg: cfg}
 }
 
-func (s *RoutingService) List() (*dto.RoutingRuleListResponse, error) {
+func (s *RoutingService) List(p dto.Pagination) (*dto.RoutingRuleListResponse, error) {
+	tx := s.db.Model(&models.RoutingRule{}).Order("priority ASC, created_at DESC")
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to list routing rules", err)
+	}
 	var rules []models.RoutingRule
-	if err := s.db.Order("priority ASC, created_at DESC").Find(&rules).Error; err != nil {
+	if err := applyPagination(tx, p).Find(&rules).Error; err != nil {
 		return nil, NewInternalError("Failed to list routing rules", err)
 	}
 	dtos := make([]dto.RoutingRuleDTO, len(rules))
 	for i, r := range rules {
 		dtos[i] = toRoutingRuleDTO(r)
 	}
-	return &dto.RoutingRuleListResponse{Rules: dtos, Total: len(dtos)}, nil
+	page, pageSize := pagedResponse(p, total)
+	return &dto.RoutingRuleListResponse{Rules: dtos, Total: int(total), Page: page, PageSize: pageSize}, nil
 }
 
 func (s *RoutingService) Get(id string) (*dto.RoutingRuleDTO, error) {
@@ -168,7 +174,7 @@ func (s *RoutingService) ImportPreset(presetName string) (*dto.ImportPresetRespo
 		imported++
 	}
 
-	listRes, err := s.List()
+	listRes, err := s.List(dto.PaginationAll)
 	if err != nil {
 		return nil, err
 	}

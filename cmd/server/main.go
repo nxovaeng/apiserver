@@ -159,7 +159,7 @@ func cmdToken(args []string) {
 		_ = database.Migrate(db)
 
 		tokSvc := service.NewTokenService(db, cfg, Version)
-		res, err := tokSvc.List()
+		res, err := tokSvc.List(dto.PaginationAll)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "查询 Token 失败: %v\n", err)
 			os.Exit(1)

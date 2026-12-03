@@ -74,16 +74,22 @@ func (s *DomainService) SetAcmeRunner(runner AcmeRunner) {
 	}
 }
 
-func (s *DomainService) List() (*dto.DomainListResponse, error) {
+func (s *DomainService) List(p dto.Pagination) (*dto.DomainListResponse, error) {
+	tx := s.db.Model(&models.Domain{}).Order("created_at DESC")
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to fetch domains", err)
+	}
 	var domains []models.Domain
-	if err := s.db.Order("created_at DESC").Find(&domains).Error; err != nil {
+	if err := applyPagination(tx, p).Find(&domains).Error; err != nil {
 		return nil, NewInternalError("Failed to fetch domains", err)
 	}
 	dtos := make([]dto.DomainDTO, len(domains))
 	for i, d := range domains {
 		dtos[i] = toDomainDTO(d)
 	}
-	return &dto.DomainListResponse{Domains: dtos, Total: len(dtos)}, nil
+	page, pageSize := pagedResponse(p, total)
+	return &dto.DomainListResponse{Domains: dtos, Total: int(total), Page: page, PageSize: pageSize}, nil
 }
 
 func (s *DomainService) Get(id string) (*dto.DomainDTO, error) {
@@ -298,7 +304,7 @@ func (s *DomainService) ScanAndImportCertificates() (*dto.ScanImportCertificates
 		importedCount++
 	}
 
-	listRes, err := s.List()
+	listRes, err := s.List(dto.PaginationAll)
 	if err != nil {
 		return nil, err
 	}

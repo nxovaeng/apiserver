@@ -49,6 +49,15 @@ func respondError(c *gin.Context, status int, code dto.ErrorCode, msg string, de
 	})
 }
 
+// parsePagination reads ?page=&page_size= for list endpoints. Defaults:
+// page=1, page_size=50, page_size capped at 200. Missing or invalid
+// values fall back to the defaults.
+func parsePagination(c *gin.Context) dto.Pagination {
+	page, _ := strconv.Atoi(c.Query("page"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	return dto.Pagination{Page: page, PageSize: pageSize}.Normalized()
+}
+
 func respondServiceError(c *gin.Context, err error) {
 	if appErr, ok := service.AsAppError(err); ok {
 		respondError(c, appErr.HTTPStatus, appErr.Code, appErr.Message, appErr.Details)
@@ -82,7 +91,7 @@ func (h *Handler) VerifyAuth(c *gin.Context) {
 
 // ListTokens handles GET /api/v1/tokens.
 func (h *Handler) ListTokens(c *gin.Context) {
-	res, err := h.Tokens.List()
+	res, err := h.Tokens.List(parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -145,7 +154,7 @@ func (h *Handler) GetDashboard(c *gin.Context) {
 
 // ListUsers handles GET /api/v1/users.
 func (h *Handler) ListUsers(c *gin.Context) {
-	res, err := h.Users.List(c.Query("q"))
+	res, err := h.Users.List(c.Query("q"), parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -225,7 +234,7 @@ func (h *Handler) ResetUserTraffic(c *gin.Context) {
 
 // ListInbounds handles GET /api/v1/inbounds.
 func (h *Handler) ListInbounds(c *gin.Context) {
-	res, err := h.Inbounds.List()
+	res, err := h.Inbounds.List(parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -305,7 +314,7 @@ func (h *Handler) GetInboundWGClient(c *gin.Context) {
 
 // ListOutbounds handles GET /api/v1/outbounds.
 func (h *Handler) ListOutbounds(c *gin.Context) {
-	res, err := h.Outbounds.List()
+	res, err := h.Outbounds.List(parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -425,7 +434,7 @@ func (h *Handler) GenerateOutboundWGKeys(c *gin.Context) {
 
 // ListRouting handles GET /api/v1/routing.
 func (h *Handler) ListRouting(c *gin.Context) {
-	res, err := h.Routing.List()
+	res, err := h.Routing.List(parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -510,7 +519,7 @@ func (h *Handler) GetGeoData(c *gin.Context) {
 
 // ListDomains handles GET /api/v1/domains.
 func (h *Handler) ListDomains(c *gin.Context) {
-	res, err := h.Domains.List()
+	res, err := h.Domains.List(parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -690,7 +699,7 @@ func (h *Handler) UpdateWGServer(c *gin.Context) {
 
 // ListWGPeers handles GET /api/v1/wireguard/peers.
 func (h *Handler) ListWGPeers(c *gin.Context) {
-	res, err := h.WireGuard.ListPeers()
+	res, err := h.WireGuard.ListPeers(parsePagination(c))
 	if err != nil {
 		respondServiceError(c, err)
 		return

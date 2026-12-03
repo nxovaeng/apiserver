@@ -9,8 +9,39 @@ import (
 
 	"gorm.io/gorm"
 
+	"xray-panel-server/internal/dto"
 	"xray-panel-server/internal/models"
 )
+
+// applyPagination applies Limit/Offset for the normalized page to tx.
+// PaginationAll passes the query through unchanged (no limit).
+func applyPagination(tx *gorm.DB, p dto.Pagination) *gorm.DB {
+	p = p.Normalized()
+	if p.All {
+		return tx
+	}
+	return tx.Limit(p.PageSize).Offset(p.Offset())
+}
+
+// pagedResponse resolves the page/page_size echoed back in a list
+// response. For PaginationAll the page size is the full row count.
+func pagedResponse(p dto.Pagination, total int64) (page, pageSize int) {
+	p = p.Normalized()
+	if p.All {
+		return 1, int(total)
+	}
+	return p.Page, p.PageSize
+}
+
+// countTotal returns the number of rows matched by tx (ignoring any
+// Limit/Offset the caller may apply afterwards).
+func countTotal(tx *gorm.DB) (int64, error) {
+	var total int64
+	if err := tx.Count(&total).Error; err != nil {
+		return 0, err
+	}
+	return total, nil
+}
 
 func resolvePublicHost(db *gorm.DB) string {
 	if host := models.GetServerPublicHost(db); host != "" {

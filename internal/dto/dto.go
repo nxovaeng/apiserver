@@ -2,6 +2,52 @@ package dto
 
 import "time"
 
+// Pagination carries list paging parameters (?page=&page_size=).
+//
+// Normalized defaults: page=1, page_size=50, page_size capped at 200.
+// Invalid values (0, negative, unparsable) fall back to the defaults.
+const (
+	DefaultPageSize = 50
+	MaxPageSize     = 200
+)
+
+type Pagination struct {
+	Page     int `json:"page"`
+	PageSize int `json:"page_size"`
+	// All disables paging and returns every row. Internal (non-HTTP)
+	// callers only; HTTP handlers always go through Normalized.
+	All bool `json:"-"`
+}
+
+// PaginationAll returns every row without paging (internal use only, e.g.
+// CLI token listing and scan-import responses that must not truncate).
+// Do not mutate the returned value.
+var PaginationAll = Pagination{Page: 1, All: true}
+
+func (p Pagination) Normalized() Pagination {
+	if p.All {
+		return Pagination{Page: 1, All: true}
+	}
+	if p.Page < 1 {
+		p.Page = 1
+	}
+	if p.PageSize <= 0 {
+		p.PageSize = DefaultPageSize
+	}
+	if p.PageSize > MaxPageSize {
+		p.PageSize = MaxPageSize
+	}
+	return p
+}
+
+// Offset returns the row offset for the normalized page.
+func (p Pagination) Offset() int {
+	if p.All {
+		return 0
+	}
+	return (p.Page - 1) * p.PageSize
+}
+
 // DeleteResponse represents the standard deletion result.
 type DeleteResponse struct {
 	ID      string `json:"id"`
@@ -41,8 +87,10 @@ type APITokenDTO struct {
 }
 
 type TokenListResponse struct {
-	Tokens []APITokenDTO `json:"tokens"`
-	Total  int           `json:"total"`
+	Tokens   []APITokenDTO `json:"tokens"`
+	Total    int           `json:"total"`
+	Page     int           `json:"page"`
+	PageSize int           `json:"page_size"`
 }
 
 type CreateTokenRequest struct {
@@ -172,8 +220,10 @@ type UserDTO struct {
 }
 
 type UserListResponse struct {
-	Users []UserDTO `json:"users"`
-	Total int       `json:"total"`
+	Users    []UserDTO `json:"users"`
+	Total    int       `json:"total"`
+	Page     int       `json:"page"`
+	PageSize int       `json:"page_size"`
 }
 
 type CreateUserRequest struct {
@@ -242,6 +292,8 @@ type InboundDTO struct {
 type InboundListResponse struct {
 	Inbounds []InboundDTO `json:"inbounds"`
 	Total    int          `json:"total"`
+	Page     int          `json:"page"`
+	PageSize int          `json:"page_size"`
 }
 
 type UpsertInboundRequest struct {
@@ -328,6 +380,8 @@ type OutboundDTO struct {
 type OutboundListResponse struct {
 	Outbounds []OutboundDTO `json:"outbounds"`
 	Total     int           `json:"total"`
+	Page      int           `json:"page"`
+	PageSize  int           `json:"page_size"`
 }
 
 type UpsertOutboundRequest struct {
@@ -425,8 +479,10 @@ type RoutingRuleDTO struct {
 }
 
 type RoutingRuleListResponse struct {
-	Rules []RoutingRuleDTO `json:"rules"`
-	Total int              `json:"total"`
+	Rules    []RoutingRuleDTO `json:"rules"`
+	Total    int              `json:"total"`
+	Page     int              `json:"page"`
+	PageSize int              `json:"page_size"`
 }
 
 type UpsertRoutingRuleRequest struct {
@@ -477,8 +533,10 @@ type DomainDTO struct {
 }
 
 type DomainListResponse struct {
-	Domains []DomainDTO `json:"domains"`
-	Total   int         `json:"total"`
+	Domains  []DomainDTO `json:"domains"`
+	Total    int         `json:"total"`
+	Page     int         `json:"page"`
+	PageSize int         `json:"page_size"`
 }
 
 type UpsertDomainRequest struct {
@@ -647,6 +705,8 @@ type WGPeerListResponse struct {
 	Peers           []WGPeerDTO `json:"peers"`
 	NextAvailableIP string      `json:"next_available_ip"`
 	Total           int         `json:"total"`
+	Page            int         `json:"page"`
+	PageSize        int         `json:"page_size"`
 }
 
 type UpsertWGPeerRequest struct {

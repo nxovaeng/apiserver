@@ -153,10 +153,15 @@ func (s *TokenService) Verify(ctx *AuthContext) *dto.AuthVerifyResponse {
 	}
 }
 
-// List returns all API tokens without exposing hashes or plaintext secrets.
-func (s *TokenService) List() (*dto.TokenListResponse, error) {
+// List returns API tokens without exposing hashes or plaintext secrets.
+func (s *TokenService) List(p dto.Pagination) (*dto.TokenListResponse, error) {
+	tx := s.db.Model(&models.APIToken{}).Order("created_at DESC")
+	total, err := countTotal(tx)
+	if err != nil {
+		return nil, NewInternalError("Failed to list API tokens", err)
+	}
 	var tokens []models.APIToken
-	if err := s.db.Order("created_at DESC").Find(&tokens).Error; err != nil {
+	if err := applyPagination(tx, p).Find(&tokens).Error; err != nil {
 		return nil, NewInternalError("Failed to list API tokens", err)
 	}
 
@@ -164,7 +169,8 @@ func (s *TokenService) List() (*dto.TokenListResponse, error) {
 	for i, t := range tokens {
 		dtos[i] = toTokenDTO(t)
 	}
-	return &dto.TokenListResponse{Tokens: dtos, Total: len(dtos)}, nil
+	page, pageSize := pagedResponse(p, total)
+	return &dto.TokenListResponse{Tokens: dtos, Total: int(total), Page: page, PageSize: pageSize}, nil
 }
 
 // Create generates a new revocable static Bearer token and returns its plaintext once.
