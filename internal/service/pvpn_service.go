@@ -54,6 +54,8 @@ func NewPVPNService(db *gorm.DB, cfg *config.Config) *PVPNService {
 	binPath := "/usr/local/bin/wireproxy"
 	socksHost := "127.0.0.1"
 	socksPort := 1080
+	ipCheckURL := ""
+	healthCheckURL := ""
 
 	if db != nil {
 		val := models.GetSettingValue(db, "pvpn_socks_port", "")
@@ -77,13 +79,17 @@ func NewPVPNService(db *gorm.DB, cfg *config.Config) *PVPNService {
 		if socksPort == 1080 && cfg.PVPN.SocksPort > 0 {
 			socksPort = cfg.PVPN.SocksPort
 		}
+		ipCheckURL = strings.TrimSpace(cfg.PVPN.IPCheckURL)
+		healthCheckURL = strings.TrimSpace(cfg.PVPN.HealthCheckURL)
 	}
 
 	mgrCfg := proton.ManagerConfig{
-		DataDir:    dataDir,
-		BinaryPath: binPath,
-		SocksHost:  socksHost,
-		SocksPort:  socksPort,
+		DataDir:        dataDir,
+		BinaryPath:     binPath,
+		SocksHost:      socksHost,
+		SocksPort:      socksPort,
+		IPCheckURL:     ipCheckURL,
+		HealthCheckURL: healthCheckURL,
 	}
 	mgr := proton.NewManager(mgrCfg, nil)
 

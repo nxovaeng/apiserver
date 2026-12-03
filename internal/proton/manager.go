@@ -65,7 +65,23 @@ type ManagerConfig struct {
 	// StartTimeout bounds how long Start waits for the SOCKS listener
 	// after spawning wireproxy. Zero means DefaultWireproxyStartTimeout.
 	StartTimeout time.Duration
+	// IPCheckURL is the endpoint GetRealIP queries through the SOCKS
+	// proxy to learn the exit IP. Empty means DefaultIPCheckURL.
+	IPCheckURL string
+	// HealthCheckURL is the endpoint checkHealthAndFailover probes
+	// through the SOCKS proxy. Empty means DefaultHealthCheckURL.
+	HealthCheckURL string
 }
+
+// DefaultIPCheckURL is the exit-IP lookup used when no override is
+// configured. DefaultHealthCheckURL is the connectivity probe used by
+// the watchdog. Both are overridable via ManagerConfig (and via the
+// pvpn.ip_check_url / pvpn.health_check_url config keys) so a blocked
+// or rate-limited default does not make the status page misreport.
+const (
+	DefaultIPCheckURL     = "https://ipinfo.io/json"
+	DefaultHealthCheckURL = "http://connectivitycheck.gstatic.com/generate_204"
+)
 
 // Manager coordinates Proton VPN guest credentials, server lists, and WireProxy runtime.
 type Manager struct {
@@ -106,6 +122,12 @@ func NewManager(cfg ManagerConfig, client *Client) *Manager {
 	}
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = DefaultWireproxyStartTimeout
+	}
+	if strings.TrimSpace(cfg.IPCheckURL) == "" {
+		cfg.IPCheckURL = DefaultIPCheckURL
+	}
+	if strings.TrimSpace(cfg.HealthCheckURL) == "" {
+		cfg.HealthCheckURL = DefaultHealthCheckURL
 	}
 	if client == nil {
 		client = NewClient("", 30*time.Second)
@@ -1069,6 +1091,22 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	return m.Stop()
 }
 
+// ipCheckURL returns the configured exit-IP lookup endpoint.
+func (m *Manager) ipCheckURL() string {
+	if strings.TrimSpace(m.cfg.IPCheckURL) != "" {
+		return strings.TrimSpace(m.cfg.IPCheckURL)
+	}
+	return DefaultIPCheckURL
+}
+
+// healthCheckURL returns the configured connectivity-probe endpoint.
+func (m *Manager) healthCheckURL() string {
+	if strings.TrimSpace(m.cfg.HealthCheckURL) != "" {
+		return strings.TrimSpace(m.cfg.HealthCheckURL)
+	}
+	return DefaultHealthCheckURL
+}
+
 // GetRealIP checks exit IP via the local SOCKS5 proxy.
 func (m *Manager) GetRealIP(ctx context.Context) string {
 	if !m.IsRunning() {
@@ -1098,7 +1136,7 @@ func (m *Manager) GetRealIP(ctx context.Context) string {
 		Timeout: 4 * time.Second,
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipinfo.io/json", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.ipCheckURL(), nil)
 	if err != nil {
 		return "Unknown"
 	}
@@ -1313,7 +1351,7 @@ func (m *Manager) checkHealthAndFailover(ctx context.Context) {
 		Timeout: 3 * time.Second,
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://connectivitycheck.gstatic.com/generate_204", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.healthCheckURL(), nil)
 	if err != nil {
 		return
 	}

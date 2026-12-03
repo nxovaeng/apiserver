@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"xray-panel-server/internal/proton"
 )
 
 // Config holds all configuration for xray-panel-server.
@@ -34,6 +36,13 @@ type PVPNConfig struct {
 	SocksPort   int    `yaml:"socks_port"`
 	ServiceName string `yaml:"service_name"`
 	RepoURL     string `yaml:"repo_url"`
+	// IPCheckURL is the endpoint queried through the SOCKS proxy to
+	// learn the exit IP. HealthCheckURL is the endpoint the watchdog
+	// probes through the proxy. Both default to the Proton/Google
+	// endpoints; override them when the defaults are blocked or
+	// rate-limited from the exit, otherwise the status page misreports.
+	IPCheckURL     string `yaml:"ip_check_url"`
+	HealthCheckURL string `yaml:"health_check_url"`
 }
 
 // SpeedtestConfig holds the speedtest origin (test file) location. The file
@@ -195,6 +204,12 @@ func (c *Config) applyDefaults() {
 	if c.PVPN.RepoURL == "" {
 		c.PVPN.RepoURL = "https://github.com/nxovaeng/pvpn-wireproxy.git"
 	}
+	if strings.TrimSpace(c.PVPN.IPCheckURL) == "" {
+		c.PVPN.IPCheckURL = proton.DefaultIPCheckURL
+	}
+	if strings.TrimSpace(c.PVPN.HealthCheckURL) == "" {
+		c.PVPN.HealthCheckURL = proton.DefaultHealthCheckURL
+	}
 }
 
 // Validate checks configuration values for obvious problems.
@@ -212,6 +227,17 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Acme.ArchiveURL) != "" && !strings.HasPrefix(c.Acme.ArchiveURL, "https://") {
 		return fmt.Errorf("acme.archive_url 必须为 https 地址")
+	}
+	for _, field := range []struct {
+		name string
+		url  string
+	}{
+		{"pvpn.ip_check_url", c.PVPN.IPCheckURL},
+		{"pvpn.health_check_url", c.PVPN.HealthCheckURL},
+	} {
+		if u := strings.TrimSpace(field.url); u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("%s 必须为 http(s) 地址", field.name)
+		}
 	}
 	if strings.TrimSpace(c.Acme.ArchiveSHA256) != "" {
 		h := strings.ToLower(strings.TrimSpace(c.Acme.ArchiveSHA256))
