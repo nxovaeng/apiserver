@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,6 +16,80 @@ import (
 	"xray-panel-server/internal/service"
 )
 
+// fakeWireproxySrc is a minimal stand-in for the real wireproxy binary:
+// it parses BindAddress out of the -c config file, listens on it, and
+// accepts (then drops) connections until killed. Start's SOCKS health
+// check needs a real listener; the old `exit 0` shell script would now
+// correctly fail startup.
+const fakeWireproxySrc = `package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"strings"
+)
+
+func main() {
+	confPath := ""
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" && i+1 < len(args) {
+			confPath = args[i+1]
+		}
+	}
+	if confPath == "" {
+		fmt.Fprintln(os.Stderr, "missing -c <conf>")
+		os.Exit(1)
+	}
+	data, err := os.ReadFile(confPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	addr := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "BindAddress") {
+			addr = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "BindAddress")), "="))
+		}
+	}
+	if addr == "" {
+		fmt.Fprintln(os.Stderr, "no BindAddress in conf")
+		os.Exit(1)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c.Close()
+	}
+}
+`
+
+// buildFakeWireproxy compiles fakeWireproxySrc into an executable file.
+func buildFakeWireproxy(t *testing.T, dir string) string {
+	t.Helper()
+	srcPath := filepath.Join(dir, "fakewireproxy.go")
+	if err := os.WriteFile(srcPath, []byte(fakeWireproxySrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(dir, "wireproxy")
+	cmd := exec.Command("go", "build", "-o", binPath, srcPath)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake wireproxy failed: %v\n%s", err, out)
+	}
+	return binPath
+}
+
 func TestPVPNService(t *testing.T) {
 	db, cfg, _ := setupTestEnv(t)
 	tempDir, err := os.MkdirTemp("", "pvpn_svc_test_*")
@@ -23,11 +98,9 @@ func TestPVPNService(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Create a dummy wireproxy binary file so LocateWireproxy succeeds
-	dummyBin := filepath.Join(tempDir, "wireproxy")
-	if err := os.WriteFile(dummyBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	// Build a fake wireproxy binary that really listens, so LocateWireproxy
+	// succeeds and Start's SOCKS health check passes.
+	dummyBin := buildFakeWireproxy(t, tempDir)
 
 	cfg.PVPN.Enabled = true
 	cfg.PVPN.DataDir = tempDir

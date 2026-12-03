@@ -30,7 +30,15 @@ const (
 	SessionFileName = "session.json"
 	ServersFileName = "servers.json"
 	PIDFileName     = "wireproxy.pid"
+	// WireproxyLogFileName is where wireproxy stdout/stderr go on every
+	// start (truncated). A failed start leaves its real error here
+	// instead of discarding it to /dev/null.
+	WireproxyLogFileName = "wireproxy.log"
 )
+
+// DefaultWireproxyStartTimeout bounds how long Start waits for the SOCKS
+// listener to come up before declaring the start failed.
+const DefaultWireproxyStartTimeout = 5 * time.Second
 
 // Pinned wireproxy release. Upstream publishes checksums.txt, and the
 // hashes below were verified against it (2026-12-03); they are pinned in
@@ -52,6 +60,9 @@ type ManagerConfig struct {
 	SocksHost  string
 	SocksPort  int
 	RepoURL    string
+	// StartTimeout bounds how long Start waits for the SOCKS listener
+	// after spawning wireproxy. Zero means DefaultWireproxyStartTimeout.
+	StartTimeout time.Duration
 }
 
 // Manager coordinates Proton VPN guest credentials, server lists, and WireProxy runtime.
@@ -86,6 +97,9 @@ func NewManager(cfg ManagerConfig, client *Client) *Manager {
 	}
 	if cfg.SocksPort <= 0 {
 		cfg.SocksPort = 1080
+	}
+	if cfg.StartTimeout <= 0 {
+		cfg.StartTimeout = DefaultWireproxyStartTimeout
 	}
 	if client == nil {
 		client = NewClient("", 30*time.Second)
@@ -677,7 +691,12 @@ func (m *Manager) IsRunning() bool {
 	return false
 }
 
-// Start launches wireproxy with the target server.
+// Start launches wireproxy with the target server and verifies it is
+// actually serving: after spawning, it polls the SOCKS listen address
+// until a TCP connect succeeds (or StartTimeout elapses) and fails with
+// the real cause otherwise. wireproxy stdout/stderr are captured to
+// wireproxy.log in DataDir so a failed start leaves its own error
+// message behind instead of being discarded.
 func (m *Manager) Start(ctx context.Context, server *Server) error {
 	binPath, err := m.EnsureWireproxy(ctx)
 	if err != nil {
@@ -698,13 +717,31 @@ func (m *Manager) Start(ctx context.Context, server *Server) error {
 		return fmt.Errorf("write wireproxy.conf failed: %w", err)
 	}
 
+	logPath := filepath.Join(m.cfg.DataDir, WireproxyLogFileName)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return fmt.Errorf("open wireproxy log file failed: %w", err)
+	}
+
 	cmd := exec.Command(binPath, "-c", confPath)
 	cmd.Dir = m.cfg.DataDir
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
 		return fmt.Errorf("spawn wireproxy failed: %w", err)
 	}
+	// Reap the child exactly once; closing the log file here also
+	// flushes the last lines a crashed process wrote. `exited` is
+	// closed (not sent on) so both the listener probe and the failure
+	// cleanup below can observe the exit without racing over one value.
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		_ = logFile.Close()
+		close(exited)
+	}()
 
 	// Save PID
 	pidPath := filepath.Join(m.cfg.DataDir, PIDFileName)
@@ -719,13 +756,85 @@ func (m *Manager) Start(ctx context.Context, server *Server) error {
 	m.failCount = 0
 	m.mu.Unlock()
 
-	// Give it a moment to bind
-	time.Sleep(300 * time.Millisecond)
+	// Verify the SOCKS listener really came up instead of sleeping a
+	// fixed 300ms and reporting success no matter what.
+	if err := m.waitForSocksListener(ctx, exited, func() error { return waitErr }); err != nil {
+		_ = cmd.Process.Kill()
+		<-exited
+		m.mu.Lock()
+		if m.cmd == cmd {
+			m.cmd = nil
+			m.activeSrv = nil
+			m.activeCC = ""
+			m.cachedIP = ""
+			m.cachedIPAt = time.Time{}
+		}
+		m.mu.Unlock()
+		_ = os.Remove(pidPath)
+		return err
+	}
 
 	// Ensure watchdog is active
 	m.ensureWatchdog()
 
 	return nil
+}
+
+// startTimeout returns the configured startup probe budget.
+func (m *Manager) startTimeout() time.Duration {
+	if m.cfg.StartTimeout <= 0 {
+		return DefaultWireproxyStartTimeout
+	}
+	return m.cfg.StartTimeout
+}
+
+// waitForSocksListener polls the configured SOCKS address until a TCP
+// connect succeeds, the process exits early, or the timeout elapses.
+// exitErr reports the child's Wait error once `exited` is closed.
+func (m *Manager) waitForSocksListener(ctx context.Context, exited <-chan struct{}, exitErr func() error) error {
+	addr := net.JoinHostPort(m.cfg.SocksHost, strconv.Itoa(m.cfg.SocksPort))
+	timeout := m.startTimeout()
+	deadline := time.Now().Add(timeout)
+	for {
+		select {
+		case <-exited:
+			if err := exitErr(); err != nil {
+				return fmt.Errorf("wireproxy exited during startup: %v; wireproxy log: %s", err, m.wireproxyLogTail())
+			}
+			return fmt.Errorf("wireproxy exited during startup; wireproxy log: %s", m.wireproxyLogTail())
+		default:
+		}
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("wireproxy SOCKS port %s did not start listening within %s; wireproxy log: %s", addr, timeout, m.wireproxyLogTail())
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wireproxy startup cancelled: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// wireproxyLogTail returns the tail of the current wireproxy log file
+// for inclusion in startup errors. Never returns an empty string.
+func (m *Manager) wireproxyLogTail() string {
+	const maxTailBytes = 2048
+	data, err := os.ReadFile(filepath.Join(m.cfg.DataDir, WireproxyLogFileName))
+	if err != nil {
+		return "(no wireproxy log file)"
+	}
+	if len(data) > maxTailBytes {
+		data = data[len(data)-maxTailBytes:]
+	}
+	if tail := strings.TrimSpace(string(data)); tail != "" {
+		return tail
+	}
+	return "(wireproxy log is empty)"
 }
 
 // Stop stops the wireproxy process.

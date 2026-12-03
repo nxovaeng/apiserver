@@ -316,6 +316,107 @@ func TestManager_SelectServerNoSilentCountryFallback(t *testing.T) {
 	}
 }
 
+func TestManager_StartFailsWhenBinaryExits(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/v4/sessions":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok", "UID": "uid"})
+		case "/auth/v4/credentialless":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok2", "UID": "uid2", "RefreshToken": "rt"})
+		case "/vpn/v1/certificate":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "Certificate": "cert", "ExpirationTime": time.Now().Add(7 * 24 * time.Hour).Unix()})
+		default:
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000})
+		}
+	}))
+	defer ts.Close()
+
+	client := proton.NewClient(ts.URL, 5*time.Second)
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:      tempDir,
+		BinaryPath:   "/bin/false", // exits immediately, never listens
+		SocksHost:    "127.0.0.1",
+		SocksPort:    11801,
+		StartTimeout: 2 * time.Second,
+	}, client)
+
+	srv := &proton.Server{Name: "US-FREE#1", Country: "US", EntryIP: "192.0.2.1", X25519PublicKey: "key1", EndpointPort: 51820}
+	if err := mgr.Start(context.Background(), srv); err == nil {
+		t.Fatal("Start with an immediately-exiting binary succeeded, want an error")
+	} else if !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("Start error = %v, want it to report the early exit", err)
+	}
+	if mgr.IsRunning() {
+		t.Error("IsRunning = true after a failed Start")
+	}
+	// The failed start must leave its log behind instead of /dev/null.
+	if data, err := os.ReadFile(filepath.Join(tempDir, proton.WireproxyLogFileName)); err != nil {
+		t.Errorf("wireproxy log file missing after failed Start: %v", err)
+	} else {
+		_ = data
+	}
+}
+
+func TestManager_StartFailsWhenPortNeverListens(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	// A binary that stays alive but never binds the SOCKS port: the old
+	// code slept 300ms and reported success for exactly this case.
+	sleepBin := filepath.Join(tempDir, "sleepy-wireproxy")
+	if err := os.WriteFile(sleepBin, []byte("#!/bin/sh\nsleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/v4/sessions":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok", "UID": "uid"})
+		case "/auth/v4/credentialless":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok2", "UID": "uid2", "RefreshToken": "rt"})
+		case "/vpn/v1/certificate":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "Certificate": "cert", "ExpirationTime": time.Now().Add(7 * 24 * time.Hour).Unix()})
+		default:
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000})
+		}
+	}))
+	defer ts.Close()
+
+	client := proton.NewClient(ts.URL, 5*time.Second)
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:      tempDir,
+		BinaryPath:   sleepBin,
+		SocksHost:    "127.0.0.1",
+		SocksPort:    11802,
+		StartTimeout: 2 * time.Second,
+	}, client)
+
+	srv := &proton.Server{Name: "US-FREE#1", Country: "US", EntryIP: "192.0.2.1", X25519PublicKey: "key1", EndpointPort: 51820}
+	start := time.Now()
+	err = mgr.Start(context.Background(), srv)
+	if err == nil {
+		t.Fatal("Start with a never-listening binary succeeded, want an error")
+	}
+	if !strings.Contains(err.Error(), "did not start listening") {
+		t.Fatalf("Start error = %v, want it to report the missing listener", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("Start took %v, want it to fail near the 2s timeout", elapsed)
+	}
+	if mgr.IsRunning() {
+		t.Error("IsRunning = true after a failed Start")
+	}
+}
+
 func TestManager_ForceLoginGuestWithProxyConcurrent(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "proton_test_*")
 	if err != nil {
