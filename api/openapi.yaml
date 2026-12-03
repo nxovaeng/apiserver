@@ -34,6 +34,8 @@ tags:
     description: Domain management and TLS/ACME certificate scanning
   - name: WireGuard
     description: Linux kernel WireGuard (wg0) server and peer management
+  - name: Proton VPN
+    description: Proton VPN guest login, wireproxy runtime, and Xray outbound integration
   - name: Xray & System
     description: Xray service lifecycle, settings, panel restart, and service logs
   - name: Subscriptions
@@ -1306,6 +1308,254 @@ paths:
                 $ref: "#/components/schemas/WGKeyPairEnvelope"
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/pvpn/status:
+    get:
+      tags: [Proton VPN]
+      summary: Get Proton VPN (wireproxy) status
+      operationId: getPVPNStatus
+      responses:
+        "200":
+          description: Proton VPN status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNStatusEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/pvpn/config:
+    get:
+      tags: [Proton VPN]
+      summary: Get Proton VPN configuration (SOCKS listen port/host, data dir, API proxy URL)
+      operationId: getPVPNConfig
+      responses:
+        "200":
+          description: Proton VPN configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNConfigEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      tags: [Proton VPN]
+      summary: Update Proton VPN configuration (SOCKS port and API proxy URL)
+      operationId: updatePVPNConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PVPNConfigRequest"
+      responses:
+        "200":
+          description: Updated Proton VPN configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNConfigEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/pvpn/login:
+    post:
+      tags: [Proton VPN]
+      summary: Guest-login to Proton VPN (fetch 24h WireGuard certificate; captcha token or API proxy URL may be supplied)
+      operationId: loginPVPN
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PVPNLoginRequest"
+      responses:
+        "200":
+          description: Login result (success, or human-verification challenge when Proton requires a captcha)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNLoginEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/session:
+    post:
+      tags: [Proton VPN]
+      summary: Import an existing Proton session (access_token + refresh_token) and sync the WireGuard certificate
+      operationId: importPVPNsession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PVPNImportSessionRequest"
+      responses:
+        "200":
+          description: Imported session credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNLoginEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/pvpn/countries:
+    get:
+      tags: [Proton VPN]
+      summary: List available Proton VPN exit countries
+      operationId: getPVPNCountries
+      responses:
+        "200":
+          description: Proton VPN exit countries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNCountriesEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/servers:
+    get:
+      tags: [Proton VPN]
+      summary: List available Proton VPN servers, optionally filtered by country
+      operationId: getPVPNServers
+      parameters:
+        - name: country
+          in: query
+          required: false
+          description: ISO country code filter (e.g. US, JP); empty returns all servers
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Proton VPN servers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNServersEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/connect:
+    post:
+      tags: [Proton VPN]
+      summary: Connect to a Proton VPN server (country and/or server; defaults to US when both are empty)
+      operationId: connectPVPN
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PVPNConnectRequest"
+      responses:
+        "200":
+          description: Connected Proton VPN server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNConnectEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/disconnect:
+    post:
+      tags: [Proton VPN]
+      summary: Disconnect the Proton VPN wireproxy process
+      operationId: disconnectPVPN
+      responses:
+        "200":
+          description: Disconnected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNActionEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/service/{action}:
+    post:
+      tags: [Proton VPN]
+      summary: Control the wireproxy service (start/stop/restart/status)
+      operationId: pvpnServiceAction
+      parameters:
+        - name: action
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [start, stop, restart, status]
+      responses:
+        "200":
+          description: Action executed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNActionEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/install:
+    post:
+      tags: [Proton VPN]
+      summary: Install wireproxy (download the binary if missing)
+      operationId: installPVPN
+      responses:
+        "200":
+          description: wireproxy installed and ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PVPNActionEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/SystemCommandFailed"
+
+  /api/v1/pvpn/ensure-outbound:
+    post:
+      tags: [Proton VPN]
+      summary: Ensure the Xray SOCKS5 outbound pointing at local wireproxy (tag "proton") exists
+      operationId: ensurePVPNOutbound
+      responses:
+        "200":
+          description: Proton Xray outbound
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OutboundEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
 
   /api/v1/xray/status:
     get:
@@ -4174,6 +4424,290 @@ components:
         sub_path:
           type: string
           nullable: true
+
+    PVPNStatusResponse:
+      type: object
+      properties:
+        installed:
+          type: boolean
+        service_status:
+          type: string
+          enum: [not_installed, active, inactive]
+        running:
+          type: boolean
+        server:
+          type: string
+        country:
+          type: string
+        ip:
+          type: string
+          description: Current exit IP as measured by the Proton engine
+        port:
+          type: integer
+        logged_in:
+          type: boolean
+        auth_mode:
+          type: string
+          description: "Auth mode of the current session; currently always \"guest\""
+        cert_expires_at:
+          type: integer
+          format: int64
+        total_servers:
+          type: integer
+          description: "Currently not populated by the backend (always 0)"
+        tier:
+          type: integer
+          description: "Currently not populated by the backend (always 0)"
+        outbound_exists:
+          type: boolean
+        outbound_tag:
+          type: string
+        api_endpoint:
+          type: string
+        session_path:
+          type: string
+
+    PVPNStatusEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNStatusResponse"
+
+    PVPNCountryDTO:
+      type: object
+      properties:
+        code:
+          type: string
+        name:
+          type: string
+        count:
+          type: integer
+        avg_load:
+          type: integer
+
+    PVPNCountriesResponse:
+      type: object
+      properties:
+        countries:
+          type: array
+          items:
+            $ref: "#/components/schemas/PVPNCountryDTO"
+
+    PVPNCountriesEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNCountriesResponse"
+
+    PVPNServerDTO:
+      type: object
+      properties:
+        name:
+          type: string
+        entry_ip:
+          type: string
+        exit_ip:
+          type: string
+          description: "Currently mirrors entry_ip; the backend has no separate exit IP per server"
+        country:
+          type: string
+        tier:
+          type: integer
+        load:
+          type: integer
+        score:
+          type: number
+          format: double
+        status:
+          type: integer
+
+    PVPNServersResponse:
+      type: object
+      properties:
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/PVPNServerDTO"
+
+    PVPNServersEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNServersResponse"
+
+    PVPNConnectRequest:
+      type: object
+      properties:
+        country:
+          type: string
+          description: "ISO country code; defaults to US when both country and server are empty"
+        server:
+          type: string
+          nullable: true
+        ensure_outbound:
+          type: boolean
+
+    PVPNConnectResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        server:
+          type: string
+        country:
+          type: string
+        outbound_tag:
+          type: string
+        message:
+          type: string
+
+    PVPNConnectEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNConnectResponse"
+
+    PVPNActionResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+
+    PVPNActionEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNActionResponse"
+
+    PVPNConfigRequest:
+      type: object
+      required: [socks_port]
+      properties:
+        socks_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        api_proxy_url:
+          type: string
+          nullable: true
+
+    PVPNConfigResponse:
+      type: object
+      properties:
+        socks_port:
+          type: integer
+        socks_host:
+          type: string
+        data_dir:
+          type: string
+        session_path:
+          type: string
+        api_proxy_url:
+          type: string
+        message:
+          type: string
+
+    PVPNConfigEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNConfigResponse"
+
+    PVPNLoginRequest:
+      type: object
+      properties:
+        captcha_token:
+          type: string
+          nullable: true
+        api_proxy_url:
+          type: string
+          nullable: true
+
+    PVPNImportSessionRequest:
+      type: object
+      required: [access_token, refresh_token]
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        uid:
+          type: string
+          nullable: true
+        user_id:
+          type: string
+          nullable: true
+        wg_private_key:
+          type: string
+          nullable: true
+        wg_certificate:
+          type: string
+          nullable: true
+        cert_expires_at:
+          type: integer
+          format: int64
+          nullable: true
+
+    PVPNLoginResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+        cert_expires_at:
+          type: integer
+          format: int64
+        auth_mode:
+          type: string
+        session_path:
+          type: string
+        human_verification_needed:
+          type: boolean
+        captcha_web_url:
+          type: string
+        captcha_token:
+          type: string
+        captcha_methods:
+          type: array
+          items:
+            type: string
+
+    PVPNLoginEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/PVPNLoginResponse"
 
     UpdateSettingsRequest:
       type: object
