@@ -20,6 +20,7 @@ type AuthVerifyResponse struct {
 	TokenID          string `json:"token_id"`
 	TokenName        string `json:"token_name"`
 	TokenPrefix      string `json:"token_prefix"`
+	TokenRole        string `json:"token_role"`
 	Version          string `json:"version"`
 	ServerPublicHost string `json:"server_public_host"`
 	SubDomain        string `json:"sub_domain"`
@@ -31,6 +32,7 @@ type APITokenDTO struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
 	TokenPrefix string     `json:"token_prefix"`
+	Role        string     `json:"role"`
 	ExpiresAt   *time.Time `json:"expires_at"`
 	Revoked     bool       `json:"revoked"`
 	LastUsedAt  *time.Time `json:"last_used_at"`
@@ -46,6 +48,9 @@ type TokenListResponse struct {
 type CreateTokenRequest struct {
 	Name        string `json:"name" binding:"required,min=1,max=64"`
 	ExpiresDays *int   `json:"expires_days"`
+	// Role is "admin" (default) or "read-only". Read-only tokens may only
+	// perform safe reads and cannot manage tokens or change anything.
+	Role string `json:"role,omitempty"`
 }
 
 type CreateTokenResponse struct {

@@ -150,6 +150,7 @@ func (s *Server) setupRoutes() {
 	// Protected /api/v1 routes (Bearer Token required)
 	apiV1 := s.router.Group("/api/v1")
 	apiV1.Use(BearerAuthMiddleware(s.v1Handler.Tokens, s.authLimiter))
+	apiV1.Use(RoleGuardMiddleware())
 	{
 		// Auth & Tokens
 		apiV1.GET("/auth/verify", s.v1Handler.VerifyAuth)

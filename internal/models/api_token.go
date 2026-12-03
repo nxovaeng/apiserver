@@ -22,6 +22,28 @@ const (
 	APITokenSaltBytes = 32
 )
 
+// Token roles. Admin tokens may call every route; read-only tokens may only
+// perform safe reads (see api.RoleGuardMiddleware). Rows created before
+// roles existed have an empty Role and are treated as admin.
+const (
+	TokenRoleAdmin    = "admin"
+	TokenRoleReadOnly = "read-only"
+)
+
+// IsValidTokenRole reports whether role is a known token role.
+func IsValidTokenRole(role string) bool {
+	return role == TokenRoleAdmin || role == TokenRoleReadOnly
+}
+
+// NormalizeTokenRole maps "" (legacy rows) and any unknown value to admin,
+// so a missing or corrupt role can never silently downgrade a token.
+func NormalizeTokenRole(role string) string {
+	if role == TokenRoleReadOnly {
+		return TokenRoleReadOnly
+	}
+	return TokenRoleAdmin
+}
+
 // APIToken represents a revocable static Bearer API token.
 // Plaintext tokens are never stored; only a salted SHA-256 hash (see
 // HashAPITokenWithSalt), the hex-encoded per-token salt, and a display prefix
@@ -34,6 +56,7 @@ type APIToken struct {
 	TokenPrefix string     `json:"token_prefix" gorm:"not null"`
 	TokenHash   string     `json:"-" gorm:"uniqueIndex;not null"`
 	Salt        string     `json:"-" gorm:"not null;default:''"`
+	Role        string     `json:"role" gorm:"not null;default:'admin';index"`
 	ExpiresAt   *time.Time `json:"expires_at" gorm:"index"`
 	Revoked     bool       `json:"revoked" gorm:"default:false;index"`
 	LastUsedAt  *time.Time `json:"last_used_at"`
@@ -58,6 +81,12 @@ func (t *APIToken) IsValid(now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// RoleNormalized returns the effective role: "read-only" only when stored
+// as such, "admin" for empty (legacy rows) or unknown values.
+func (t *APIToken) RoleNormalized() string {
+	return NormalizeTokenRole(t.Role)
 }
 
 // GenerateAPIToken creates a CSPRNG token formatted as "xrp_<48 chars>",

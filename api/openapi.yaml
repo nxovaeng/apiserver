@@ -1962,6 +1962,7 @@ components:
         - token_id
         - token_name
         - token_prefix
+        - token_role
         - version
         - server_public_host
         - sub_domain
@@ -1976,6 +1977,10 @@ components:
           type: string
         token_prefix:
           type: string
+        token_role:
+          type: string
+          enum: [admin, read-only]
+          description: Role of the token used for this request. Read-only tokens may only perform safe reads; writes, token management, and secret-exposing reads return 403 FORBIDDEN.
         version:
           type: string
         server_public_host:
@@ -1999,7 +2004,7 @@ components:
 
     APITokenDTO:
       type: object
-      required: [id, name, token_prefix, revoked, last_ip, created_at]
+      required: [id, name, token_prefix, role, revoked, last_ip, created_at]
       properties:
         id:
           type: string
@@ -2008,6 +2013,10 @@ components:
         token_prefix:
           type: string
           example: xrp_9a3f...
+        role:
+          type: string
+          enum: [admin, read-only]
+          description: admin may call every route; read-only may only perform safe reads (writes, token management, and secret-exposing reads return 403 FORBIDDEN). Tokens created before roles existed report admin.
         expires_at:
           type: string
           format: date-time
@@ -2059,6 +2068,11 @@ components:
           minimum: 0
           nullable: true
           description: Token TTL in days (0 or null means permanent)
+        role:
+          type: string
+          enum: [admin, read-only]
+          default: admin
+          description: admin (default) may call every route; read-only may only perform safe reads.
 
     CreateTokenResponse:
       type: object

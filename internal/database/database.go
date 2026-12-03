@@ -103,6 +103,7 @@ func Seed(db *gorm.DB, cfg *config.Config) (*SeedResult, error) {
 			TokenPrefix: prefix,
 			TokenHash:   hash,
 			Salt:        salt,
+			Role:        models.TokenRoleAdmin,
 		}
 		if err := db.Create(tok).Error; err != nil {
 			return nil, err

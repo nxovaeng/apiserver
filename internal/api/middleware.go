@@ -164,3 +164,58 @@ func BearerAuthMiddleware(tokenSvc *service.TokenService, failLimiter *SlidingWi
 		c.Next()
 	}
 }
+
+// AuthContextFrom returns the authenticated token identity stored by
+// BearerAuthMiddleware, or nil when the request is unauthenticated.
+func AuthContextFrom(c *gin.Context) *service.AuthContext {
+	val, exists := c.Get(dto.AuthContextKey)
+	if !exists {
+		return nil
+	}
+	authCtx, _ := val.(*service.AuthContext)
+	return authCtx
+}
+
+// adminOnlyReadPaths are GET endpoints that expose secrets or key material
+// and are therefore admin-only even for reads.
+var adminOnlyReadPaths = map[string]bool{
+	"/api/v1/tokens":                     true,
+	"/api/v1/tokens/:id":                 true,
+	"/api/v1/xray/config":                true,
+	"/api/v1/inbounds/:id/wg-client":     true,
+	"/api/v1/wireguard/peers/:id/config": true,
+}
+
+// RoleGuardMiddleware enforces token roles after BearerAuthMiddleware has
+// authenticated the request. Admin (and bootstrap) tokens pass through.
+// Read-only tokens may only perform safe reads: every write method is
+// rejected, as are the token management endpoints and the reads listed in
+// adminOnlyReadPaths. Rejections use 403 FORBIDDEN (not 401): the token is
+// valid, it just lacks the role for this operation.
+func RoleGuardMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		authCtx := AuthContextFrom(c)
+		if authCtx == nil || authCtx.IsAdmin() {
+			c.Next()
+			return
+		}
+
+		denied := false
+		if c.Request.Method != http.MethodGet {
+			denied = true
+		} else if adminOnlyReadPaths[c.FullPath()] {
+			denied = true
+		}
+		if denied {
+			c.AbortWithStatusJSON(http.StatusForbidden, dto.ErrorResponse{
+				Success: false,
+				Error: dto.ErrorDetail{
+					Code:    dto.ErrForbidden,
+					Message: "Read-only token: this operation requires an admin token",
+				},
+			})
+			return
+		}
+		c.Next()
+	}
+}

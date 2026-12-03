@@ -18,7 +18,17 @@ type AuthContext struct {
 	TokenID     string
 	TokenName   string
 	TokenPrefix string
+	Role        string
 	IsBootstrap bool
+}
+
+// IsAdmin reports whether the token may perform any operation. Bootstrap
+// tokens and legacy rows (empty role) are admin.
+func (a *AuthContext) IsAdmin() bool {
+	if a == nil {
+		return false
+	}
+	return models.NormalizeTokenRole(a.Role) == models.TokenRoleAdmin
 }
 
 // TokenService manages revocable static Bearer API tokens and authentication.
@@ -63,6 +73,7 @@ func (s *TokenService) Authenticate(rawToken, clientIP string) (*AuthContext, er
 					TokenID:     fmt.Sprintf("bootstrap-%d", idx+1),
 					TokenName:   fmt.Sprintf("bootstrap-%d", idx+1),
 					TokenPrefix: models.TokenDisplayPrefix(boot),
+					Role:        models.TokenRoleAdmin,
 					IsBootstrap: true,
 				}, nil
 			}
@@ -121,6 +132,7 @@ func (s *TokenService) Authenticate(rawToken, clientIP string) (*AuthContext, er
 		TokenID:     tok.ID,
 		TokenName:   tok.Name,
 		TokenPrefix: tok.TokenPrefix,
+		Role:        tok.RoleNormalized(),
 		IsBootstrap: false,
 	}, nil
 }
@@ -132,6 +144,7 @@ func (s *TokenService) Verify(ctx *AuthContext) *dto.AuthVerifyResponse {
 		TokenID:          ctx.TokenID,
 		TokenName:        ctx.TokenName,
 		TokenPrefix:      ctx.TokenPrefix,
+		TokenRole:        models.NormalizeTokenRole(ctx.Role),
 		Version:          s.version,
 		ServerPublicHost: models.GetServerPublicHost(s.db),
 		SubDomain:        models.GetSubDomain(s.db),
@@ -166,6 +179,13 @@ func (s *TokenService) Create(req dto.CreateTokenRequest) (*dto.CreateTokenRespo
 	if req.ExpiresDays != nil && *req.ExpiresDays < 0 {
 		return nil, NewValidationError("expires_days must be >= 0")
 	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		role = models.TokenRoleAdmin
+	}
+	if !models.IsValidTokenRole(role) {
+		return nil, NewValidationError("role must be \"admin\" or \"read-only\"")
+	}
 
 	raw, prefix, hash, salt, err := models.GenerateAPIToken()
 	if err != nil {
@@ -183,6 +203,7 @@ func (s *TokenService) Create(req dto.CreateTokenRequest) (*dto.CreateTokenRespo
 		TokenPrefix: prefix,
 		TokenHash:   hash,
 		Salt:        salt,
+		Role:        role,
 		ExpiresAt:   expiresAt,
 	}
 	if err := s.db.Create(&tok).Error; err != nil {
@@ -224,6 +245,7 @@ func toTokenDTO(t models.APIToken) dto.APITokenDTO {
 		ID:          t.ID,
 		Name:        t.Name,
 		TokenPrefix: t.TokenPrefix,
+		Role:        t.RoleNormalized(),
 		ExpiresAt:   t.ExpiresAt,
 		Revoked:     t.Revoked,
 		LastUsedAt:  t.LastUsedAt,
