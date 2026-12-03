@@ -25,11 +25,18 @@ type Server struct {
 	nginxGen    *nginx.ConfigGenerator
 	version     string
 	authLimiter *SlidingWindowLimiter
-	subLimiter  *SlidingWindowLimiter
-	subSvc      *service.SubscriptionService
-	v1Handler   *v1.Handler
-	stopCh      chan struct{}
-	stopOnce    sync.Once
+	// subLimiter counts per (client IP, user_sub_path): users sharing one
+	// egress IP no longer starve each other.
+	subLimiter *SlidingWindowLimiter
+	// subIPCeiling bounds total subscription requests per client IP. A
+	// per-path key alone would let one IP bypass the limit by rotating
+	// random sub-paths (a fresh bucket per path); the ceiling caps that
+	// at 10x the per-user limit.
+	subIPCeiling *SlidingWindowLimiter
+	subSvc       *service.SubscriptionService
+	v1Handler    *v1.Handler
+	stopCh       chan struct{}
+	stopOnce     sync.Once
 }
 
 // NewServer constructs a configured Server ready for Run() or HTTP testing.
@@ -83,15 +90,16 @@ func NewServer(cfg *config.Config, db *gorm.DB, version string) *Server {
 	}
 
 	s := &Server{
-		config:      cfg,
-		db:          db,
-		router:      router,
-		nginxGen:    nginxGen,
-		version:     version,
-		authLimiter: NewSlidingWindowLimiter(failLimit, failWin),
-		subLimiter:  NewSlidingWindowLimiter(30, time.Minute),
-		subSvc:      subSvc,
-		stopCh:      make(chan struct{}),
+		config:       cfg,
+		db:           db,
+		router:       router,
+		nginxGen:     nginxGen,
+		version:      version,
+		authLimiter:  NewSlidingWindowLimiter(failLimit, failWin),
+		subLimiter:   NewSlidingWindowLimiter(30, time.Minute),
+		subIPCeiling: NewSlidingWindowLimiter(300, time.Minute),
+		subSvc:       subSvc,
+		stopCh:       make(chan struct{}),
 		v1Handler: &v1.Handler{
 			Version:   version,
 			Tokens:    tokenSvc,
@@ -318,12 +326,20 @@ func (s *Server) handleDynamicNoRoute(c *gin.Context) {
 		return
 	}
 
-	if !s.subLimiter.RecordAndAllow(c.ClientIP()) {
+	userSubPath := segments[0]
+
+	// Per-user bucket keyed by client IP + user_sub_path (30/min each),
+	// so several users behind one egress IP no longer share one quota.
+	// The IP-level ceiling still bounds total requests from one IP.
+	if !s.subLimiter.RecordAndAllow(c.ClientIP() + "\x00" + userSubPath) {
+		c.String(http.StatusTooManyRequests, "Rate limit exceeded")
+		return
+	}
+	if !s.subIPCeiling.RecordAndAllow(c.ClientIP()) {
 		c.String(http.StatusTooManyRequests, "Rate limit exceeded")
 		return
 	}
 
-	userSubPath := segments[0]
 	format := "base64"
 	if len(segments) == 2 {
 		format = segments[1]

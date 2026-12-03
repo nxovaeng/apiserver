@@ -50,6 +50,7 @@ func (l *SlidingWindowLimiter) RecordAndAllow(ip string) bool {
 	defer l.mu.Unlock()
 	now := time.Now()
 	l.pruneLocked(ip, now)
+	l.sweepIfLargeLocked(now)
 	if len(l.attempts[ip]) >= l.limit {
 		return false
 	}
@@ -63,7 +64,25 @@ func (l *SlidingWindowLimiter) RecordFailure(ip string) {
 	defer l.mu.Unlock()
 	now := time.Now()
 	l.pruneLocked(ip, now)
+	l.sweepIfLargeLocked(now)
 	l.attempts[ip] = append(l.attempts[ip], now)
+}
+
+// maxLimiterKeys bounds the key space before a full sweep runs.
+// pruneLocked only touches the accessed key, so idle keys (e.g. one per
+// (IP, sub-path) pair on the subscription limiter) would otherwise
+// accumulate unboundedly.
+const maxLimiterKeys = 4096
+
+// sweepIfLargeLocked drops expired timestamps for every key once the key
+// space grows large. Rare and amortized: it only runs past the threshold.
+func (l *SlidingWindowLimiter) sweepIfLargeLocked(now time.Time) {
+	if len(l.attempts) <= maxLimiterKeys {
+		return
+	}
+	for key := range l.attempts {
+		l.pruneLocked(key, now)
+	}
 }
 
 func (l *SlidingWindowLimiter) pruneLocked(ip string, now time.Time) {
