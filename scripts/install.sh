@@ -11,6 +11,10 @@
 #   ./install.sh update-geo
 #   ./install.sh status
 #
+# 环境变量:
+#   XRAY_PANEL_SERVER_REPO     GitHub 仓库 (默认 nxovaeng/apiserver)
+#   XRAY_PANEL_SERVER_VERSION  Release 版本 (默认 latest；如 v0.1.9 则下载对应 tag)
+#
 
 set -euo pipefail
 
@@ -336,17 +340,46 @@ install_server_binary() {
     fi
 
     if [[ -n "${REPO}" ]]; then
-        info "正在从 GitHub Release (${REPO}) 下载 xray-panel-server-linux-${ARCH}..."
-        local url="https://github.com/${REPO}/releases/latest/download/xray-panel-server-linux-${ARCH}"
+        local version="${XRAY_PANEL_SERVER_VERSION:-latest}"
+        local base_url
+        if [[ "${version}" == "latest" ]]; then
+            base_url="https://github.com/${REPO}/releases/latest/download"
+        elif [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            base_url="https://github.com/${REPO}/releases/download/${version}"
+        else
+            error "无效的版本号: ${version} (应为 latest 或 vX.Y.Z)"
+            exit 1
+        fi
+        if ! command -v sha256sum &>/dev/null; then
+            error "缺少 sha256sum，无法校验 Release 二进制，拒绝安装"
+            exit 1
+        fi
+        local url="${base_url}/xray-panel-server-linux-${ARCH}"
+        local sha_url="${url}.sha256"
+        info "正在从 GitHub Release (${REPO} ${version}) 下载 xray-panel-server-linux-${ARCH}..."
         if ! curl -fL --retry 3 -o "${BINARY_PATH}.tmp" "${url}"; then
             rm -f "${BINARY_PATH}.tmp"
             error "从 GitHub Release 下载失败: ${url}"
             error "请确认仓库已推送 tag 并发布对应 Release，或先本地构建/打包后通过 --bin 指定本地二进制。"
             exit 1
         fi
+        if ! curl -fL --retry 3 -o "${BINARY_PATH}.tmp.sha256" "${sha_url}"; then
+            rm -f "${BINARY_PATH}.tmp" "${BINARY_PATH}.tmp.sha256"
+            error "下载 SHA-256 校验文件失败: ${sha_url}，拒绝安装"
+            exit 1
+        fi
+        local expected actual
+        expected="$(awk '{print $1}' "${BINARY_PATH}.tmp.sha256")"
+        actual="$(sha256sum "${BINARY_PATH}.tmp" | awk '{print $1}')"
+        if [[ -z "${expected}" || "${actual}" != "${expected}" ]]; then
+            rm -f "${BINARY_PATH}.tmp" "${BINARY_PATH}.tmp.sha256"
+            error "Release 二进制 SHA-256 校验失败（期望 ${expected:-空}，实际 ${actual}），拒绝安装"
+            exit 1
+        fi
+        rm -f "${BINARY_PATH}.tmp.sha256"
         install -m 755 "${BINARY_PATH}.tmp" "${BINARY_PATH}"
         rm -f "${BINARY_PATH}.tmp"
-        success "已下载并安装 ${BINARY_PATH}"
+        success "已下载并校验安装 ${BINARY_PATH} (${version})"
         return
     fi
 
@@ -438,8 +471,15 @@ ensure_initial_token() {
     if [[ "${count}" -eq 0 ]]; then
         info "正在生成初始静态 API Token (用于 xray-panel-desktop 接入)..."
         echo ""
-        "${BINARY_PATH}" token create --name "initial-admin" --config "${CONFIG_FILE}"
+        local create_out token
+        create_out="$("${BINARY_PATH}" token create --name "initial-admin" --config "${CONFIG_FILE}")"
+        echo "${create_out}"
         echo ""
+        # 机器可解析标记：桌面端首次部署时从安装输出里取回初始 Token
+        token="$(echo "${create_out}" | awk '/^Token:[[:space:]]+xrp_/ {print $2; exit}')"
+        if [[ -n "${token}" ]]; then
+            echo "XRAY_PANEL_DEPLOY_TOKEN=${token}"
+        fi
     else
         info "数据库中已存在 ${count} 个 API Token；如需新建请运行："
         echo "  ${BINARY_PATH} token create --name <设备名> --config ${CONFIG_FILE}"
@@ -450,6 +490,13 @@ cmd_install() {
     check_root
     detect_os
     detect_arch
+    # 幂等保护：服务已在运行说明装过，直接提示走更新，不要重装覆盖
+    if [[ -x "${BINARY_PATH}" ]] && command -v systemctl &>/dev/null && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+        echo "XRAY_PANEL_ALREADY_INSTALLED=1"
+        info "xray-panel-server 已安装并在运行，无需重复安装；升级请运行："
+        echo "  $0 update"
+        return 0
+    fi
     install_dependencies
     install_xray
     prepare_nginx
