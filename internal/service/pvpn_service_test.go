@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"xray-panel-server/internal/dto"
+	"xray-panel-server/internal/models"
 	"xray-panel-server/internal/proton"
 	"xray-panel-server/internal/service"
 )
@@ -199,6 +201,18 @@ func TestPVPNService(t *testing.T) {
 
 	ctx := context.Background()
 
+	// A user-built SOCKS5 outbound sharing the proton port must NOT be
+	// claimed as the proton outbound (only tag = "proton" counts).
+	if err := db.WithContext(ctx).Create(&models.Outbound{
+		Tag:     "custom",
+		Type:    models.OutboundSOCKS5,
+		Server:  "127.0.0.1",
+		Port:    1080,
+		Enabled: true,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
 	// 1. Test GetStatus before connect
 	status, err := pvpnSvc.GetStatus(ctx)
 	if err != nil {
@@ -212,6 +226,12 @@ func TestPVPNService(t *testing.T) {
 	}
 	if status.OutboundTag != "proton" {
 		t.Errorf("expected OutboundTag = proton, got %s", status.OutboundTag)
+	}
+	if status.OutboundExists {
+		t.Errorf("expected OutboundExists = false: the same-port custom outbound must not be claimed")
+	}
+	if status.AuthMode != "guest" {
+		t.Errorf("expected AuthMode = guest before any session, got %s", status.AuthMode)
 	}
 
 	// 2. Test GetCountries
@@ -319,6 +339,27 @@ func TestPVPNService(t *testing.T) {
 		t.Errorf("expected obAfter.Port = 1088, got %d", obAfter.Port)
 	}
 
+	// 10b. Test UpdateConfig to an occupied port: it must fail before
+	// touching the manager or the DB, leaving port 1088 in place.
+	occupied, err := net.Listen("tcp", "127.0.0.1:11888")
+	if err != nil {
+		t.Fatalf("listen on 11888 failed: %v", err)
+	}
+	defer occupied.Close()
+	if _, err := pvpnSvc.UpdateConfig(ctx, dto.PVPNConfigRequest{SocksPort: 11888}); err == nil {
+		t.Errorf("expected UpdateConfig to an occupied port to fail")
+	}
+	if got := models.GetSettingValue(db, "pvpn_socks_port", ""); got != "1088" {
+		t.Errorf("expected DB pvpn_socks_port to stay 1088 after failed UpdateConfig, got %q", got)
+	}
+	cfgAfterFail, err := pvpnSvc.GetConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetConfig after failed UpdateConfig failed: %v", err)
+	}
+	if cfgAfterFail.SocksPort != 1088 {
+		t.Errorf("expected SocksPort to stay 1088 after failed UpdateConfig, got %d", cfgAfterFail.SocksPort)
+	}
+
 	// 11. Test Manual Login
 	loginResp, err := pvpnSvc.Login(ctx, dto.PVPNLoginRequest{})
 	if err != nil {
@@ -346,5 +387,21 @@ func TestPVPNService(t *testing.T) {
 	}
 	if impResp.AuthMode != "imported" {
 		t.Errorf("expected AuthMode = imported, got %s", impResp.AuthMode)
+	}
+
+	// 13. Test GetStatus after import: real AuthMode, filled
+	// TotalServers/Tier from the cached server list and session.
+	statusImported, err := pvpnSvc.GetStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetStatus after import failed: %v", err)
+	}
+	if statusImported.AuthMode != "imported" {
+		t.Errorf("expected GetStatus AuthMode = imported, got %s", statusImported.AuthMode)
+	}
+	if statusImported.TotalServers != 2 {
+		t.Errorf("expected GetStatus TotalServers = 2, got %d", statusImported.TotalServers)
+	}
+	if statusImported.Tier != 0 {
+		t.Errorf("expected GetStatus Tier = 0, got %d", statusImported.Tier)
 	}
 }

@@ -948,7 +948,6 @@ type PVPNCountriesResponse struct {
 type PVPNServerDTO struct {
 	Name    string  `json:"name"`
 	EntryIP string  `json:"entry_ip"`
-	ExitIP  string  `json:"exit_ip"`
 	Country string  `json:"country"`
 	Tier    int     `json:"tier"`
 	Load    int     `json:"load"`

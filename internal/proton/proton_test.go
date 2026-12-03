@@ -2,14 +2,23 @@ package proton_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -414,6 +423,177 @@ func TestManager_StartFailsWhenPortNeverListens(t *testing.T) {
 	}
 	if mgr.IsRunning() {
 		t.Error("IsRunning = true after a failed Start")
+	}
+}
+
+func TestManager_StopDoesNotKillForeignPID(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	// An unrelated process whose PID was recycled into a stale pid file.
+	sleepCmd := exec.Command("sleep", "30")
+	if err := sleepCmd.Start(); err != nil {
+		t.Skipf("sleep not available: %v", err)
+	}
+	defer func() {
+		_ = sleepCmd.Process.Kill()
+		_ = sleepCmd.Wait()
+	}()
+
+	pidPath := filepath.Join(tempDir, proton.PIDFileName)
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(sleepCmd.Process.Pid)), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := proton.NewManager(proton.ManagerConfig{DataDir: tempDir}, nil)
+	if err := mgr.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if err := sleepCmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("Stop killed the foreign process (pid %d): %v", sleepCmd.Process.Pid, err)
+	}
+	// The stale pid file itself is still cleaned up.
+	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+		t.Errorf("stale pid file was not removed")
+	}
+}
+
+func TestManager_StopKillsVerifiedWireproxyPID(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	// A process whose argv[0] is "wireproxy" (sleep binary copied under
+	// that name): the pid file may be trusted for this one.
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skipf("sleep not available: %v", err)
+	}
+	data, err := os.ReadFile(sleepPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(tempDir, "wireproxy")
+	if err := os.WriteFile(binPath, data, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binPath, "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pidPath := filepath.Join(tempDir, proton.PIDFileName)
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := proton.NewManager(proton.ManagerConfig{DataDir: tempDir}, nil)
+	if err := mgr.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+		// Killed as expected (Wait reports "signal: terminated").
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not kill the verified wireproxy process")
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
+// testCertPEM builds a self-signed certificate, optionally carrying the
+// given IPs as SANs, and returns it PEM-encoded.
+func testCertPEM(t *testing.T, ips []net.IP) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IPAddresses:           ips,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func testManagerWithSavedSession(t *testing.T, tempDir, certPEM string) *proton.Manager {
+	t.Helper()
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:      tempDir,
+		BinaryPath:   "/bin/true", // never reached in the mismatch case; exits at once otherwise
+		SocksHost:    "127.0.0.1",
+		SocksPort:    11803,
+		StartTimeout: 2 * time.Second,
+	}, nil)
+	now := time.Now().Unix()
+	sess := &proton.Session{
+		AccessToken:   "tok",
+		RefreshToken:  "rt",
+		UID:           "uid",
+		WGPrivateKey:  "dGVzdF9wcml2YXRlX2tleQ==",
+		WGCertificate: certPEM,
+		CertExpiresAt: now + 24*3600,
+		AuthMode:      "imported",
+		UpdatedAt:     now,
+	}
+	if err := mgr.SaveSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	return mgr
+}
+
+func TestManager_StartRejectsMismatchedCertAddress(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	mgr := testManagerWithSavedSession(t, tempDir, testCertPEM(t, []net.IP{net.ParseIP("10.9.9.9")}))
+	srv := &proton.Server{Name: "US-FREE#1", Country: "US", EntryIP: "192.0.2.1", X25519PublicKey: "key1", EndpointPort: 51820}
+	err = mgr.Start(context.Background(), srv)
+	if err == nil {
+		t.Fatal("Start with a certificate pinning 10.9.9.9 succeeded, want a mismatch error")
+	}
+	if !strings.Contains(err.Error(), "10.9.9.9") || !strings.Contains(err.Error(), "10.2.0.2") {
+		t.Fatalf("Start error = %v, want it to name both the cert address and 10.2.0.2", err)
+	}
+}
+
+func TestManager_StartAcceptsCertWithoutIPSAN(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	// No IP SAN: the normal Proton case. The address check must not
+	// block startup; /bin/true exits at once, so Start fails later at
+	// the listener probe instead.
+	mgr := testManagerWithSavedSession(t, tempDir, testCertPEM(t, nil))
+	srv := &proton.Server{Name: "US-FREE#1", Country: "US", EntryIP: "192.0.2.1", X25519PublicKey: "key1", EndpointPort: 51820}
+	err = mgr.Start(context.Background(), srv)
+	if err == nil {
+		t.Fatal("Start with /bin/true succeeded, want the listener-probe error")
+	}
+	if strings.Contains(err.Error(), "differs from the configured") {
+		t.Fatalf("Start error = %v, want no certificate-address complaint for a cert without IP SAN", err)
+	}
+	if !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("Start error = %v, want the early-exit error", err)
 	}
 }
 

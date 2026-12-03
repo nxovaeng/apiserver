@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"net"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -145,10 +146,20 @@ func (s *PVPNService) GetStatus(ctx context.Context) (*dto.PVPNStatusResponse, e
 	}
 
 	loggedIn := false
+	authMode := "guest"
+	tier := 0
 	sessionPath := ""
 	if s.manager != nil {
 		loggedIn = s.manager.HasValidSession()
 		sessionPath = s.manager.GetSessionPath()
+		// Report the session's real AuthMode ("imported" after
+		// ImportSession) instead of a hardcoded "guest".
+		if sess, err := s.manager.LoadSession(); err == nil && sess != nil {
+			if strings.TrimSpace(sess.AuthMode) != "" {
+				authMode = sess.AuthMode
+			}
+			tier = sess.MaxTier
+		}
 	}
 
 	res := &dto.PVPNStatusResponse{
@@ -160,21 +171,22 @@ func (s *PVPNService) GetStatus(ctx context.Context) (*dto.PVPNStatusResponse, e
 		IP:             exitIP,
 		Port:           s.getSocksPort(),
 		LoggedIn:       loggedIn,
-		AuthMode:       "guest",
+		AuthMode:       authMode,
 		CertExpiresAt:  certExp,
+		TotalServers:   s.manager.CachedTotalServers(),
+		Tier:           tier,
 		OutboundExists: false,
 		OutboundTag:    "proton",
 		APIEndpoint:    "internal://proton-engine",
 		SessionPath:    sessionPath,
 	}
 
-	// Check if proton outbound exists in DB
+	// Check if proton outbound exists in DB. Only tag = "proton" counts:
+	// a user-built SOCKS5 outbound that merely shares the port must not
+	// be claimed as the proton outbound.
 	var outbound models.Outbound
 	if err := s.db.WithContext(ctx).Where("tag = ?", "proton").First(&outbound).Error; err == nil && outbound.ID != "" {
 		res.OutboundExists = true
-	} else if err := s.db.WithContext(ctx).Where("type = ? AND port = ?", models.OutboundSOCKS5, s.getSocksPort()).First(&outbound).Error; err == nil && outbound.ID != "" {
-		res.OutboundExists = true
-		res.OutboundTag = outbound.Tag
 	}
 
 	return res, nil
@@ -217,10 +229,12 @@ func (s *PVPNService) GetServers(ctx context.Context, country string) (*dto.PVPN
 	}
 
 	for _, srv := range srvs {
+		// No ExitIP: proton.Server has no exit-IP field, and the
+		// entry (WireGuard endpoint) IP is not the exit IP. The real
+		// exit IP is the measured value in GetStatus (via GetRealIP).
 		resp.Servers = append(resp.Servers, dto.PVPNServerDTO{
 			Name:    srv.Name,
 			EntryIP: srv.EntryIP,
-			ExitIP:  srv.EntryIP,
 			Country: srv.Country,
 			Tier:    srv.Tier,
 			Load:    srv.Load,
@@ -387,12 +401,34 @@ func (s *PVPNService) GetConfig(ctx context.Context) (*dto.PVPNConfigResponse, e
 }
 
 // UpdateConfig updates the Proton WireProxy configuration (such as SOCKS5 port).
+//
+// Order matters: the manager (and a running wireproxy restart) is
+// applied first, and the DB is written only after that succeeds, so a
+// failed port change can no longer leave the DB committed while the
+// manager still runs the old port. Proxy-URL and outbound persistence
+// errors are returned, not swallowed.
 func (s *PVPNService) UpdateConfig(ctx context.Context, req dto.PVPNConfigRequest) (*dto.PVPNConfigResponse, error) {
 	if req.SocksPort <= 0 || req.SocksPort > 65535 {
 		return nil, NewValidationError("端口号必须在 1 到 65535 之间")
 	}
 
-	// 1. Update setting in database
+	// 0. Fail early when the new port is already taken by something
+	//    else, before touching the manager or the DB.
+	if req.SocksPort != s.getSocksPort() {
+		if err := checkTCPPortFree(s.managerSocksHost(), req.SocksPort); err != nil {
+			return nil, NewValidationError(err.Error())
+		}
+	}
+
+	// 1. Update manager first (restarts wireproxy if running). On
+	//    failure the DB is untouched.
+	if s.manager != nil {
+		if err := s.manager.SetSocksPort(ctx, req.SocksPort); err != nil {
+			return nil, NewSystemCommandError("更新 WireProxy 端口失败: "+err.Error(), err)
+		}
+	}
+
+	// 2. Persist the port setting in the database.
 	if s.db != nil {
 		var setting models.Setting
 		if err := s.db.WithContext(ctx).Where("key = ?", "pvpn_socks_port").First(&setting).Error; err != nil {
@@ -412,7 +448,7 @@ func (s *PVPNService) UpdateConfig(ctx context.Context, req dto.PVPNConfigReques
 			}
 		}
 
-		// Update proxy URL if provided or modified
+		// Update proxy URL if provided or modified.
 		proxyVal := strings.TrimSpace(req.APIProxyURL)
 		var proxySetting models.Setting
 		if err := s.db.WithContext(ctx).Where("key = ?", "pvpn_api_proxy_url").First(&proxySetting).Error; err != nil {
@@ -422,26 +458,25 @@ func (s *PVPNService) UpdateConfig(ctx context.Context, req dto.PVPNConfigReques
 				Type:   "string",
 				Remark: "Proton API Proxy URL (e.g. Deno proxy)",
 			}
-			_ = s.db.WithContext(ctx).Create(&proxySetting)
+			if err := s.db.WithContext(ctx).Create(&proxySetting).Error; err != nil {
+				return nil, NewInternalError("保存代理 URL 配置失败", err)
+			}
 		} else {
 			proxySetting.Value = proxyVal
-			_ = s.db.WithContext(ctx).Save(&proxySetting)
+			if err := s.db.WithContext(ctx).Save(&proxySetting).Error; err != nil {
+				return nil, NewInternalError("更新代理 URL 配置失败", err)
+			}
 		}
 	}
 
-	// 2. Update manager & hot reload wireproxy if running
-	if s.manager != nil {
-		if err := s.manager.SetSocksPort(ctx, req.SocksPort); err != nil {
-			return nil, NewSystemCommandError("更新 WireProxy 端口失败: "+err.Error(), err)
-		}
-	}
-
-	// 3. Update outbound in DB if tag=proton exists
+	// 3. Update outbound in DB if tag=proton exists.
 	if s.db != nil {
 		var outbound models.Outbound
 		if err := s.db.WithContext(ctx).Where("tag = ?", "proton").First(&outbound).Error; err == nil && outbound.ID != "" {
 			outbound.Port = req.SocksPort
-			_ = s.db.WithContext(ctx).Save(&outbound)
+			if err := s.db.WithContext(ctx).Save(&outbound).Error; err != nil {
+				return nil, NewInternalError("更新 proton 出站端口失败", err)
+			}
 		}
 	}
 
@@ -451,6 +486,27 @@ func (s *PVPNService) UpdateConfig(ctx context.Context, req dto.PVPNConfigReques
 	}
 	res.Message = fmt.Sprintf("已成功更新 Proton 配置 (SOCKS5 端口: %d)", req.SocksPort)
 	return res, nil
+}
+
+// managerSocksHost returns the SOCKS listen host of the proton manager.
+func (s *PVPNService) managerSocksHost() string {
+	if s.manager != nil {
+		if host := s.manager.GetSocksHost(); host != "" {
+			return host
+		}
+	}
+	return "127.0.0.1"
+}
+
+// checkTCPPortFree dials host:port and reports an error when something
+// is already listening there.
+func checkTCPPortFree(host string, port int) error {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 200*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+	_ = conn.Close()
+	return fmt.Errorf("端口 %d 已被占用", port)
 }
 
 // Login triggers an explicit fresh guest login, fetches a 24h certificate, and refreshes nodes.

@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -72,6 +74,10 @@ type Manager struct {
 	httpClient *http.Client
 	mu         sync.RWMutex
 	cmd        *exec.Cmd
+	// exitCh is closed by the Start goroutine when cmd exits, so Stop
+	// can wait for the real exit instead of racing a second Wait on
+	// the same child.
+	exitCh     chan struct{}
 	activeSrv  *Server
 	activeCC   string
 	cachedSrvs []Server
@@ -146,18 +152,31 @@ func (m *Manager) HasValidSession() bool {
 
 // SetSocksPort dynamically updates the SOCKS5 listen port.
 // If wireproxy is currently running, it re-renders the configuration and restarts wireproxy.
+// The new port is only kept when the restart succeeds: on failure the
+// previous port is restored and wireproxy is restarted on it (best
+// effort), so the manager never claims a port it is not listening on.
 func (m *Manager) SetSocksPort(ctx context.Context, port int) error {
 	if port <= 0 || port > 65535 {
 		return fmt.Errorf("invalid port: %d (must be between 1 and 65535)", port)
 	}
 
 	m.mu.Lock()
+	oldPort := m.cfg.SocksPort
 	m.cfg.SocksPort = port
 	activeSrv := m.activeSrv
 	m.mu.Unlock()
 
 	if m.IsRunning() && activeSrv != nil {
-		return m.Start(ctx, activeSrv)
+		if err := m.Start(ctx, activeSrv); err != nil {
+			m.mu.Lock()
+			m.cfg.SocksPort = oldPort
+			m.mu.Unlock()
+			// Best effort: bring the previous instance back so a bad
+			// port change does not leave the tunnel down. The original
+			// error is still the one reported.
+			_ = m.Start(ctx, activeSrv)
+			return err
+		}
 	}
 	return nil
 }
@@ -639,12 +658,29 @@ func (m *Manager) SelectServer(ctx context.Context, country, serverName string) 
 	return &candidates[0], nil
 }
 
+// Proton assigns every account the same shared tunnel address
+// (10.2.0.2/32, DNS 10.2.0.1) by design, confirmed by Proton support;
+// it is a convention, not something the certificate carries. Start
+// still cross-checks the certificate once: if it ever embeds a tunnel
+// IP (IP SAN) that differs, the config would silently blackhole
+// traffic, so that is a hard error instead.
+const (
+	defaultWGAddress = "10.2.0.2/32"
+	defaultWGDNS     = "10.2.0.1"
+)
+
 // RenderWireproxyConf creates wireproxy INI configuration string.
 func RenderWireproxyConf(privateKey string, server *Server, listenHost string, listenPort int) string {
+	return renderWireproxyConfWithNet(privateKey, server, listenHost, listenPort, defaultWGAddress, defaultWGDNS)
+}
+
+// renderWireproxyConfWithNet is RenderWireproxyConf with an explicit
+// tunnel address/DNS, used when the certificate pins a different one.
+func renderWireproxyConfWithNet(privateKey string, server *Server, listenHost string, listenPort int, wgAddress, wgDNS string) string {
 	return fmt.Sprintf(`[Interface]
 PrivateKey = %s
-Address = 10.2.0.2/32
-DNS = 10.2.0.1
+Address = %s
+DNS = %s
 
 [Peer]
 PublicKey = %s
@@ -655,12 +691,36 @@ PersistentKeepalive = 25
 BindAddress = %s:%d
 `,
 		strings.TrimSpace(privateKey),
+		strings.TrimSpace(wgAddress),
+		strings.TrimSpace(wgDNS),
 		strings.TrimSpace(server.X25519PublicKey),
 		strings.TrimSpace(server.EntryIP),
 		server.EndpointPort,
 		strings.TrimSpace(listenHost),
 		listenPort,
 	)
+}
+
+// wireguardAddressFromCert extracts the tunnel IP a Proton WireGuard
+// certificate assigns, if it carries one as an IP SAN. It returns ""
+// when the certificate has no IP SAN, is not PEM/X.509, or has no IPv4
+// SAN — the normal case for current Proton certificates, where the
+// shared 10.2.0.2/32 convention applies instead.
+func wireguardAddressFromCert(pemCert string) string {
+	block, _ := pem.Decode([]byte(pemCert))
+	if block == nil {
+		return ""
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return ""
+	}
+	for _, ip := range cert.IPAddresses {
+		if ip.To4() != nil {
+			return ip.String() + "/32"
+		}
+	}
+	return ""
 }
 
 // IsRunning checks whether the wireproxy process is active.
@@ -675,11 +735,13 @@ func (m *Manager) IsRunning() bool {
 		}
 	}
 
-	// Fallback to checking PID file
+	// Fallback to checking PID file. A stale pid file must not make a
+	// recycled PID look like a running wireproxy, so the PID is only
+	// trusted when it actually belongs to a wireproxy process.
 	pidPath := filepath.Join(m.cfg.DataDir, PIDFileName)
 	data, err := os.ReadFile(pidPath)
 	if err == nil {
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 && m.isWireproxyProcess(pid) {
 			if proc, err := os.FindProcess(pid); err == nil {
 				if err := proc.Signal(syscall.Signal(0)); err == nil {
 					return true
@@ -706,6 +768,13 @@ func (m *Manager) Start(ctx context.Context, server *Server) error {
 	sess, err := m.EnsureValidSession(ctx)
 	if err != nil {
 		return fmt.Errorf("ensure valid session failed: %w", err)
+	}
+
+	// Cross-check the tunnel address once: if the certificate pins a
+	// tunnel IP different from Proton's shared 10.2.0.2/32, starting
+	// with the hardcoded address would silently blackhole traffic.
+	if certAddr := wireguardAddressFromCert(sess.WGCertificate); certAddr != "" && certAddr != defaultWGAddress {
+		return fmt.Errorf("proton certificate assigns tunnel address %s, which differs from the configured %s; refusing to start with a mismatched address", certAddr, defaultWGAddress)
 	}
 
 	// Stop existing process if running
@@ -749,6 +818,7 @@ func (m *Manager) Start(ctx context.Context, server *Server) error {
 
 	m.mu.Lock()
 	m.cmd = cmd
+	m.exitCh = exited
 	m.activeSrv = server
 	m.activeCC = server.Country
 	m.cachedIP = ""
@@ -764,6 +834,7 @@ func (m *Manager) Start(ctx context.Context, server *Server) error {
 		m.mu.Lock()
 		if m.cmd == cmd {
 			m.cmd = nil
+			m.exitCh = nil
 			m.activeSrv = nil
 			m.activeCC = ""
 			m.cachedIP = ""
@@ -838,10 +909,19 @@ func (m *Manager) wireproxyLogTail() string {
 }
 
 // Stop stops the wireproxy process.
+//
+// The PID from the pid file is untrusted: apiserver may have restarted
+// since it was written, and the PID may since have been recycled by an
+// unrelated process. The pid-file PID is therefore signalled only after
+// isWireproxyProcess confirms it really is wireproxy; the in-process
+// child PID (our own spawn) is signalled directly. Either way the stale
+// pid file is removed.
 func (m *Manager) Stop() error {
 	m.mu.Lock()
 	cmd := m.cmd
+	exitCh := m.exitCh
 	m.cmd = nil
+	m.exitCh = nil
 	m.activeSrv = nil
 	m.activeCC = ""
 	m.cachedIP = ""
@@ -849,35 +929,125 @@ func (m *Manager) Stop() error {
 	m.mu.Unlock()
 
 	pidPath := filepath.Join(m.cfg.DataDir, PIDFileName)
-	var pids []int
+	var childPID int
 	if cmd != nil && cmd.Process != nil {
-		pids = append(pids, cmd.Process.Pid)
+		childPID = cmd.Process.Pid
 	}
+	pidFilePID := 0
 	if data, err := os.ReadFile(pidPath); err == nil {
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
-			pids = append(pids, pid)
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 && pid != childPID {
+			pidFilePID = pid
 		}
 	}
 	_ = os.Remove(pidPath)
 
-	for _, pid := range pids {
-		if proc, err := os.FindProcess(pid); err == nil {
-			_ = proc.Signal(syscall.SIGTERM)
-			// Wait briefly
-			done := make(chan struct{})
-			go func() {
-				_, _ = proc.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-time.After(500 * time.Millisecond):
-				_ = proc.Kill()
-			}
-		}
+	if childPID > 0 {
+		m.signalOwnedProcess(childPID, exitCh)
+	}
+	if pidFilePID > 0 && m.isWireproxyProcess(pidFilePID) {
+		signalPID(pidFilePID)
 	}
 
 	return nil
+}
+
+// signalOwnedProcess SIGTERMs our own child and waits for its real exit
+// (reported on exitCh by the Start reaper goroutine) before escalating
+// to SIGKILL.
+func (m *Manager) signalOwnedProcess(pid int, exitCh <-chan struct{}) {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		return
+	}
+	if exitCh != nil {
+		select {
+		case <-exitCh:
+			return
+		case <-time.After(2 * time.Second):
+		}
+		_ = proc.Kill()
+		select {
+		case <-exitCh:
+		case <-time.After(2 * time.Second):
+		}
+		return
+	}
+	// No exit watcher (defensive; Start always sets one): fall back to
+	// a plain grace period.
+	time.Sleep(500 * time.Millisecond)
+	_ = proc.Kill()
+}
+
+// signalPID SIGTERMs a foreign (pid-file) process, waits briefly for it
+// to disappear, and escalates to SIGKILL. It never calls Wait: the
+// process is not our child, so Wait would return immediately.
+func signalPID(pid int) {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		return
+	}
+	if waitForProcessExit(pid, time.Second) {
+		return
+	}
+	_ = proc.Kill()
+	waitForProcessExit(pid, time.Second)
+}
+
+// waitForProcessExit polls until signal 0 fails for pid (i.e. it is
+// gone) or the timeout elapses.
+func waitForProcessExit(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			return true
+		}
+		if err := proc.Signal(syscall.Signal(0)); err != nil {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
+// isWireproxyProcess reports whether pid belongs to a wireproxy
+// process. On Linux it inspects /proc/<pid>/cmdline: the invoked binary
+// must be named wireproxy, or the command line must reference this
+// manager's wireproxy.conf (covers a custom BinaryPath). A missing
+// /proc entry means the process is gone. On other platforms it falls
+// back to `ps -o comm=`; when neither source can confirm the identity
+// the pid is treated as not ours.
+func (m *Manager) isWireproxyProcess(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		parts := strings.Split(string(data), "\x00")
+		if len(parts) == 0 || parts[0] == "" {
+			return false
+		}
+		if filepath.Base(parts[0]) == "wireproxy" {
+			return true
+		}
+		confPath := filepath.Join(m.cfg.DataDir, ConfigFileName)
+		for _, arg := range parts {
+			if arg == confPath || arg == ConfigFileName {
+				return true
+			}
+		}
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) == "wireproxy"
 }
 
 // Connect connects or reconnects to the requested country/server.
@@ -975,6 +1145,19 @@ func (m *Manager) Status(ctx context.Context) (running bool, activeServer string
 	}
 
 	return running, activeServer, activeCountry, exitIP, certExpiresAt
+}
+
+// CachedTotalServers returns the number of Tier 0 servers in the
+// in-memory/on-disk cache without touching the network, so GetStatus
+// can report TotalServers without triggering a login or a server fetch.
+func (m *Manager) CachedTotalServers() int {
+	n := 0
+	for _, s := range m.loadCachedServers() {
+		if s.Tier == 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // GetCountries returns grouped country stats for all available Tier 0 servers.
