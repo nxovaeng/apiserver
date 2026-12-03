@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+
+	"xray-panel-server/internal/utils"
 )
 
 const (
@@ -29,6 +31,19 @@ const (
 	ServersFileName = "servers.json"
 	PIDFileName     = "wireproxy.pid"
 )
+
+// Pinned wireproxy release. Upstream publishes checksums.txt, and the
+// hashes below were verified against it (2026-12-03); they are pinned in
+// code anyway so a swapped release asset is refused even if the checksums
+// file itself were replaced. Bump the version together with the hashes.
+const wireproxyVersion = "v1.0.9"
+
+const maxWireproxyArchiveBytes = 16 << 20 // 16 MiB safety limit
+
+var wireproxySHA256ByArch = map[string]string{
+	"amd64": "beea2016a34e24762d539d7ff727188ab6709e58072d7a69085c5d4f0ae665dc",
+	"arm64": "5fdf917567e690369aadfc3422397633848f758f726de2132de187e3d4fe0213",
+}
 
 // ManagerConfig holds configurations for proton manager.
 type ManagerConfig struct {
@@ -43,6 +58,7 @@ type ManagerConfig struct {
 type Manager struct {
 	cfg        ManagerConfig
 	client     *Client
+	httpClient *http.Client
 	mu         sync.RWMutex
 	cmd        *exec.Cmd
 	activeSrv  *Server
@@ -77,8 +93,9 @@ func NewManager(cfg ManagerConfig, client *Client) *Manager {
 	_ = os.MkdirAll(cfg.DataDir, 0755)
 
 	m := &Manager{
-		cfg:    cfg,
-		client: client,
+		cfg:        cfg,
+		client:     client,
+		httpClient: &http.Client{Timeout: 90 * time.Second},
 	}
 	// Try loading cached servers and session
 	m.loadCachedServers()
@@ -99,6 +116,13 @@ func (m *Manager) GetSocksHost() string {
 
 func (m *Manager) GetSessionPath() string {
 	return filepath.Join(m.cfg.DataDir, SessionFileName)
+}
+
+// SetHTTPClient overrides the HTTP client used for downloads (tests).
+func (m *Manager) SetHTTPClient(hc *http.Client) {
+	if hc != nil {
+		m.httpClient = hc
+	}
 }
 
 func (m *Manager) HasValidSession() bool {
@@ -157,31 +181,33 @@ func (m *Manager) EnsureWireproxy(ctx context.Context) (string, error) {
 	if arch != "amd64" && arch != "arm64" {
 		return "", fmt.Errorf("unsupported architecture for wireproxy: %s", arch)
 	}
+	expectedSHA256 := wireproxySHA256ByArch[arch]
+	if expectedSHA256 == "" {
+		return "", fmt.Errorf("no pinned SHA-256 for wireproxy %s, refusing to install", arch)
+	}
 
-	version := "v1.0.9"
 	fileName := fmt.Sprintf("wireproxy_linux_%s.tar.gz", arch)
-	url := fmt.Sprintf("https://github.com/pufferffish/wireproxy/releases/download/%s/%s", version, fileName)
+	url := fmt.Sprintf("https://github.com/pufferffish/wireproxy/releases/download/%s/%s", wireproxyVersion, fileName)
 
 	destPath := filepath.Join(m.cfg.DataDir, "wireproxy")
 	targetBin := "/usr/local/bin/wireproxy"
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	// Download to a verified temp file first: the archive is hashed while
+	// streaming, size-capped, and the digest checked before anything is
+	// extracted. A tampered or swapped release is refused here.
+	archivePath, err := utils.DownloadVerified(ctx, m.httpClient, url, expectedSHA256, maxWireproxyArchiveBytes, m.cfg.DataDir, "wireproxy-*.tar.gz")
 	if err != nil {
-		return "", fmt.Errorf("create download request failed: %w", err)
+		return "", err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0")
+	defer os.Remove(archivePath)
 
-	resp, err := http.DefaultClient.Do(req)
+	archiveFile, err := os.Open(archivePath)
 	if err != nil {
-		return "", fmt.Errorf("download wireproxy failed: %w", err)
+		return "", fmt.Errorf("open verified wireproxy archive failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer archiveFile.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download wireproxy failed with HTTP %d", resp.StatusCode)
-	}
-
-	gzr, err := gzip.NewReader(resp.Body)
+	gzr, err := gzip.NewReader(archiveFile)
 	if err != nil {
 		return "", fmt.Errorf("open gzip stream failed: %w", err)
 	}

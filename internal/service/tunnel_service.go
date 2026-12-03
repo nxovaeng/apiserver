@@ -3,11 +3,11 @@ package service
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -17,6 +17,7 @@ import (
 	"xray-panel-server/internal/config"
 	"xray-panel-server/internal/dto"
 	"xray-panel-server/internal/models"
+	"xray-panel-server/internal/utils"
 )
 
 // TunnelCmdRunner abstracts OS command execution & lookups for unit testing.
@@ -39,6 +40,21 @@ func (defaultTunnelRunner) Run(ctx context.Context, name string, args ...string)
 
 func (defaultTunnelRunner) FileExists(path string) bool {
 	return fileExists(path)
+}
+
+// Pinned cloudflared release. Cloudflare publishes no checksums file for
+// the standalone binaries, so the SHA-256 of each arch binary is pinned
+// here (computed from the release assets fetched over HTTPS, 2026-12-03).
+// The `latest` redirect is never used: a floating ref plus no integrity
+// check meant any upstream change (or a compromised download) would run as
+// root on install. Bump the version together with the hashes below.
+const cloudflaredVersion = "2026.11.2"
+
+const maxCloudflaredBinaryBytes = 64 << 20 // 64 MiB safety limit
+
+var cloudflaredSHA256ByArch = map[string]string{
+	"amd64": "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf",
+	"arm64": "04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281",
 }
 
 // CFTunnelService manages optional Cloudflare Tunnel (cloudflared) installation and systemd service.
@@ -69,6 +85,12 @@ func (s *CFTunnelService) SetRunner(r TunnelCmdRunner) {
 func (s *CFTunnelService) SetBinaryDest(path string) {
 	if path != "" {
 		s.binaryDest = path
+	}
+}
+
+func (s *CFTunnelService) SetHTTPClient(c *http.Client) {
+	if c != nil {
+		s.httpClient = c
 	}
 }
 
@@ -173,35 +195,24 @@ func (s *CFTunnelService) InstallBinary(ctx context.Context) (*dto.CFTunnelInsta
 	default:
 		return nil, NewValidationError("暂不支持当前 CPU 架构自动安装 cloudflared: " + runtime.GOARCH)
 	}
-
-	dlURL := fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-%s", cfArch)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return nil, NewInternalError("创建下载请求失败", err)
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, NewSystemCommandError("下载 cloudflared 失败: "+err.Error(), err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, NewSystemCommandError(fmt.Sprintf("下载 cloudflared 返回状态码 %d", resp.StatusCode), nil)
+	expectedSHA256 := cloudflaredSHA256ByArch[cfArch]
+	if expectedSHA256 == "" {
+		return nil, NewValidationError("未配置 cloudflared " + cfArch + " 架构的 SHA-256 pin，拒绝安装")
 	}
 
-	tmpPath := s.binaryDest + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	// Versioned URL, never the `latest` redirect: the pinned digest below
+	// only means something for a fixed release.
+	dlURL := fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/download/%s/cloudflared-linux-%s", cloudflaredVersion, cfArch)
+	// Temp file lives next to the destination so the final rename stays on
+	// the same filesystem. DownloadVerified hashes while streaming, caps
+	// the body, and verifies the digest before returning.
+	tmpPath, err := utils.DownloadVerified(ctx, s.httpClient, dlURL, expectedSHA256, maxCloudflaredBinaryBytes, filepath.Dir(s.binaryDest), "cloudflared-*.tmp")
 	if err != nil {
-		return nil, NewSystemCommandError("创建 cloudflared 临时文件失败: "+err.Error(), err)
+		return nil, NewSystemCommandError(err.Error(), err)
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		_ = f.Close()
+	if err := os.Chmod(tmpPath, 0755); err != nil {
 		_ = os.Remove(tmpPath)
-		return nil, NewSystemCommandError("写入 cloudflared 失败: "+err.Error(), err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, NewSystemCommandError("关闭 cloudflared 文件失败: "+err.Error(), err)
+		return nil, NewSystemCommandError("设置 cloudflared 权限失败: "+err.Error(), err)
 	}
 	if err := os.Rename(tmpPath, s.binaryDest); err != nil {
 		_ = os.Remove(tmpPath)
