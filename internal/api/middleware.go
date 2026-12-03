@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"xray-panel-server/internal/dto"
 	"xray-panel-server/internal/service"
@@ -181,6 +182,7 @@ func AuthContextFrom(c *gin.Context) *service.AuthContext {
 var adminOnlyReadPaths = map[string]bool{
 	"/api/v1/tokens":                     true,
 	"/api/v1/tokens/:id":                 true,
+	"/api/v1/audit-logs":                 true,
 	"/api/v1/xray/config":                true,
 	"/api/v1/inbounds/:id/wg-client":     true,
 	"/api/v1/wireguard/peers/:id/config": true,
@@ -217,5 +219,49 @@ func RoleGuardMiddleware() gin.HandlerFunc {
 			return
 		}
 		c.Next()
+	}
+}
+
+// AuditMiddleware records authenticated write operations to the audit log.
+// It must run after BearerAuthMiddleware (it needs the auth context) but
+// before RoleGuardMiddleware: a guard rejection aborts the chain, so a
+// later-registered audit middleware would never run and denied attempts
+// would go unrecorded. Reads are not recorded. The insert is best-effort
+// and never fails the request it describes.
+func AuditMiddleware(db *gorm.DB) gin.HandlerFunc {
+	auditSvc := service.NewAuditService(db)
+	return func(c *gin.Context) {
+		if c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead {
+			c.Next()
+			return
+		}
+		c.Next()
+
+		authCtx := AuthContextFrom(c)
+		if authCtx == nil {
+			return
+		}
+		// Path/query parameters only; request bodies are never stored
+		// (they may contain secrets). Sensitive parameter values are
+		// redacted inside AuditService.Record.
+		params := make(map[string]string)
+		for _, p := range c.Params {
+			params["path:"+p.Key] = p.Value
+		}
+		for key, values := range c.Request.URL.Query() {
+			if len(values) > 0 {
+				params["query:"+key] = values[0]
+			}
+		}
+		auditSvc.Record(service.AuditEntry{
+			TokenID:     authCtx.TokenID,
+			TokenName:   authCtx.TokenName,
+			TokenPrefix: authCtx.TokenPrefix,
+			Method:      c.Request.Method,
+			Path:        c.Request.URL.Path,
+			Params:      params,
+			StatusCode:  c.Writer.Status(),
+			ClientIP:    c.ClientIP(),
+		})
 	}
 }

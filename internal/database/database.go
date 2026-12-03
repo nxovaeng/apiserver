@@ -50,6 +50,7 @@ func Init(dbPath string) (*gorm.DB, error) {
 func Migrate(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&models.APIToken{},
+		&models.AuditLog{},
 		&models.User{},
 		&models.Domain{},
 		&models.Inbound{},

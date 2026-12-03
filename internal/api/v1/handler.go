@@ -16,6 +16,7 @@ import (
 type Handler struct {
 	Version   string
 	Tokens    *service.TokenService
+	Audit     *service.AuditService
 	Dashboard *service.DashboardService
 	Users     *service.UserService
 	Inbounds  *service.InboundService
@@ -82,6 +83,23 @@ func (h *Handler) VerifyAuth(c *gin.Context) {
 // ListTokens handles GET /api/v1/tokens.
 func (h *Handler) ListTokens(c *gin.Context) {
 	res, err := h.Tokens.List()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// ListAuditLogs handles GET /api/v1/audit-logs.
+func (h *Handler) ListAuditLogs(c *gin.Context) {
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	offset, _ := strconv.Atoi(c.Query("offset"))
+	res, err := h.Audit.List(service.AuditListFilter{
+		Limit:  limit,
+		Offset: offset,
+		Method: c.Query("method"),
+		Q:      c.Query("q"),
+	})
 	if err != nil {
 		respondServiceError(c, err)
 		return

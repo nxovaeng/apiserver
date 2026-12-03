@@ -143,6 +143,46 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /api/v1/audit-logs:
+    get:
+      tags: [Auth & Tokens]
+      summary: List API audit log entries (admin only, newest first)
+      description: Records authenticated write operations (method, path, redacted parameters, outcome). Reads are not recorded. Read-only tokens get 403.
+      operationId: listAuditLogs
+      parameters:
+        - name: limit
+          in: query
+          description: Max entries (default 100, max 500)
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          schema:
+            type: integer
+        - name: method
+          in: query
+          description: Filter by HTTP method (e.g. POST, DELETE)
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Substring filter on token name or token prefix
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Audit log page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditLogListEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /api/v1/dashboard:
     get:
       tags: [Dashboard]
@@ -1820,6 +1860,17 @@ components:
             error:
               code: UNAUTHORIZED
               message: Invalid or revoked API token
+    Forbidden:
+      description: Valid token, but the token role does not allow this operation (e.g. read-only token attempting a write)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            error:
+              code: FORBIDDEN
+              message: "Read-only token: this operation requires an admin token"
     NotFound:
       description: Resource not found
       content:
@@ -2114,6 +2165,58 @@ components:
           enum: [true]
         data:
           $ref: "#/components/schemas/TokenDeleteResponse"
+
+    # ===== Audit log =====
+    AuditLogDTO:
+      type: object
+      required: [id, created_at, token_id, token_name, token_prefix, method, path, params, status_code, success, client_ip]
+      properties:
+        id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        token_id:
+          type: string
+        token_name:
+          type: string
+        token_prefix:
+          type: string
+        method:
+          type: string
+        path:
+          type: string
+        params:
+          type: string
+          description: JSON object of path/query parameters with sensitive values replaced by "[REDACTED]"; request bodies are never stored
+        status_code:
+          type: integer
+        success:
+          type: boolean
+        client_ip:
+          type: string
+
+    AuditLogListResponse:
+      type: object
+      required: [logs, total]
+      properties:
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditLogDTO"
+        total:
+          type: integer
+          format: int64
+
+    AuditLogListEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/AuditLogListResponse"
 
     # ===== Dashboard =====
     DashboardCounts:

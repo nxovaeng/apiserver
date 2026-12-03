@@ -53,6 +53,7 @@ func NewServer(cfg *config.Config, db *gorm.DB, version string) *Server {
 	}
 
 	tokenSvc := service.NewTokenService(db, cfg, version)
+	auditSvc := service.NewAuditService(db)
 	userSvc := service.NewUserService(db)
 	inboundSvc := service.NewInboundService(db, cfg, nginxGen)
 	outboundSvc := service.NewOutboundService(db, cfg)
@@ -94,6 +95,7 @@ func NewServer(cfg *config.Config, db *gorm.DB, version string) *Server {
 		v1Handler: &v1.Handler{
 			Version:   version,
 			Tokens:    tokenSvc,
+			Audit:     auditSvc,
 			Dashboard: dashSvc,
 			Users:     userSvc,
 			Inbounds:  inboundSvc,
@@ -150,6 +152,9 @@ func (s *Server) setupRoutes() {
 	// Protected /api/v1 routes (Bearer Token required)
 	apiV1 := s.router.Group("/api/v1")
 	apiV1.Use(BearerAuthMiddleware(s.v1Handler.Tokens, s.authLimiter))
+	// Audit first: RoleGuard aborts denied requests, which would skip a
+	// later-registered audit middleware.
+	apiV1.Use(AuditMiddleware(s.db))
 	apiV1.Use(RoleGuardMiddleware())
 	{
 		// Auth & Tokens
@@ -157,6 +162,7 @@ func (s *Server) setupRoutes() {
 		apiV1.GET("/tokens", s.v1Handler.ListTokens)
 		apiV1.POST("/tokens", s.v1Handler.CreateToken)
 		apiV1.DELETE("/tokens/:id", s.v1Handler.DeleteToken)
+		apiV1.GET("/audit-logs", s.v1Handler.ListAuditLogs)
 
 		// Dashboard
 		apiV1.GET("/dashboard", s.v1Handler.GetDashboard)
