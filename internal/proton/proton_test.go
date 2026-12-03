@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,5 +313,103 @@ func TestManager_SelectServerNoSilentCountryFallback(t *testing.T) {
 	}
 	if srv, err := mgr.SelectServer(ctx, "", ""); err != nil || srv.Name != "US-FREE#1" {
 		t.Fatalf("SelectServer(\"\") = %v, err = %v", srv, err)
+	}
+}
+
+func TestManager_ForceLoginGuestWithProxyConcurrent(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	type hits struct {
+		sessions, credentialless, cert, logicals atomic.Int32
+	}
+	newProxy := func(tag string) (*httptest.Server, *hits) {
+		h := &hits{}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth/v4/sessions":
+				h.sessions.Add(1)
+				// Hold the request so the two concurrent logins overlap.
+				time.Sleep(100 * time.Millisecond)
+				json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok-" + tag, "UID": "uid-" + tag})
+			case "/auth/v4/credentialless":
+				h.credentialless.Add(1)
+				json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok2-" + tag, "UID": "uid2-" + tag, "RefreshToken": "rt-" + tag})
+			case "/vpn/v1/certificate":
+				h.cert.Add(1)
+				json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "Certificate": "cert-" + tag, "ExpirationTime": time.Now().Add(7 * 24 * time.Hour).Unix()})
+			case "/vpn/v2/logicals":
+				h.logicals.Add(1)
+				json.NewEncoder(w).Encode(map[string]any{
+					"Code": 1000,
+					"LogicalServers": []map[string]any{
+						{
+							"ID": "US-1", "Name": "US-FREE#1", "ExitCountry": "US", "Tier": 0, "Load": 50,
+							"Servers": []map[string]any{{"EntryIP": "1.1.1.1", "X25519PublicKey": "key1", "WGPorts": map[string]any{"UDP": []int{51820}}}},
+						},
+					},
+				})
+			default:
+				json.NewEncoder(w).Encode(map[string]any{"Code": 1000})
+			}
+		}))
+		return ts, h
+	}
+
+	tsA, hitsA := newProxy("A")
+	defer tsA.Close()
+	tsB, hitsB := newProxy("B")
+	defer tsB.Close()
+
+	const sharedBase = "https://api.protonvpn.ch"
+	client := proton.NewClient(sharedBase, 5*time.Second)
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:   tempDir,
+		SocksHost: "127.0.0.1",
+		SocksPort: 1080,
+	}, client)
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var sessA, sessB *proton.Session
+	var errA, errB error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		sessA, _, errA = mgr.ForceLoginGuestWithProxy(ctx, tsA.URL, "")
+	}()
+	go func() {
+		defer wg.Done()
+		sessB, _, errB = mgr.ForceLoginGuestWithProxy(ctx, tsB.URL, "")
+	}()
+	wg.Wait()
+
+	if errA != nil {
+		t.Fatalf("login via proxy A failed: %v", errA)
+	}
+	if errB != nil {
+		t.Fatalf("login via proxy B failed: %v", errB)
+	}
+	// Each login must have used its own proxy end to end (phase 1 token).
+	if sessA == nil || sessA.AccessToken != "tok2-A" {
+		t.Fatalf("login A session = %+v, want AccessToken tok2-A", sessA)
+	}
+	if sessB == nil || sessB.AccessToken != "tok2-B" {
+		t.Fatalf("login B session = %+v, want AccessToken tok2-B", sessB)
+	}
+	// No request leaked to the other proxy: exactly one full login
+	// sequence per proxy. With the old SetBaseURL + defer-restore code
+	// the overlapping logins would interleave and these counts skew.
+	for name, h := range map[string]*hits{"A": hitsA, "B": hitsB} {
+		if got := []int32{h.sessions.Load(), h.credentialless.Load(), h.cert.Load(), h.logicals.Load()}; got[0] != 1 || got[1] != 1 || got[2] != 1 || got[3] != 1 {
+			t.Errorf("proxy %s hits = sessions/credentialless/cert/logicals %v, want 1 each", name, got)
+		}
+	}
+	// The shared client must be untouched by both proxy logins.
+	if got := mgr.GetClientBaseURL(); got != sharedBase {
+		t.Errorf("shared client base URL = %s, want %s", got, sharedBase)
 	}
 }

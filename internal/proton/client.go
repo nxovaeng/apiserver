@@ -38,6 +38,23 @@ func (c *Client) SetHTTPClient(hc *http.Client) {
 	}
 }
 
+// WithBaseURL returns a new Client sharing the same underlying HTTP
+// transport but pinned to a different API base URL. The returned client
+// is independent: requests through it never read or write the receiver's
+// baseURL, so a per-request proxy (e.g. guest login via a Deno edge
+// proxy) cannot redirect concurrent requests that use the shared client.
+// Prefer this over SetBaseURL for any temporary, request-scoped override.
+func (c *Client) WithBaseURL(baseURL string) *Client {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		baseURL = ProtonAPIBaseURL
+	}
+	return &Client{
+		httpClient: c.httpClient,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+	}
+}
+
 // SetBaseURL overrides or updates the Proton API base URL (e.g. to route via Deno edge proxy).
 func (c *Client) SetBaseURL(baseURL string) {
 	baseURL = strings.TrimSpace(baseURL)

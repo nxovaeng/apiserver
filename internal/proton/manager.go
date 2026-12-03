@@ -346,12 +346,33 @@ func (m *Manager) EnsureValidSession(ctx context.Context) (*Session, error) {
 
 // ForceLoginGuest performs an explicit fresh guest login or resumes with a solved captcha token.
 func (m *Manager) ForceLoginGuest(ctx context.Context, captchaToken string) (*Session, *CaptchaChallenge, error) {
+	return m.forceLoginGuest(ctx, m.client, captchaToken)
+}
+
+// ForceLoginGuestWithProxy performs guest login via a specified API proxy URL (e.g. Deno proxy) to bypass datacenter IP CAPTCHA.
+//
+// The proxy applies only to this login: it runs on a request-scoped
+// client derived from the shared one, so concurrent logins or other API
+// calls are never redirected and the shared client's base URL is never
+// mutated (the old SetBaseURL + defer-restore pattern raced with any
+// concurrent request).
+func (m *Manager) ForceLoginGuestWithProxy(ctx context.Context, proxyURL, captchaToken string) (*Session, *CaptchaChallenge, error) {
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" {
+		return m.ForceLoginGuest(ctx, captchaToken)
+	}
+	return m.forceLoginGuest(ctx, m.client.WithBaseURL(proxyURL), captchaToken)
+}
+
+// forceLoginGuest is ForceLoginGuest run against an explicit client so a
+// per-request proxy URL can be used without touching m.client.
+func (m *Manager) forceLoginGuest(ctx context.Context, client *Client, captchaToken string) (*Session, *CaptchaChallenge, error) {
 	m.mu.Lock()
 	anonToken := m.pendingAnonToken
 	anonUID := m.pendingAnonUID
 	m.mu.Unlock()
 
-	newSess, challenge, err := m.client.LoginGuestWithCaptcha(ctx, anonToken, anonUID, captchaToken)
+	newSess, challenge, err := client.LoginGuestWithCaptcha(ctx, anonToken, anonUID, captchaToken)
 	if err != nil {
 		return nil, nil, fmt.Errorf("guest login failed: %w", err)
 	}
@@ -370,15 +391,20 @@ func (m *Manager) ForceLoginGuest(ctx context.Context, captchaToken string) (*Se
 	m.pendingChallenge = nil
 	m.mu.Unlock()
 
-	if err := m.client.RegisterCertificate(ctx, newSess); err != nil {
+	if err := client.RegisterCertificate(ctx, newSess); err != nil {
 		return nil, nil, fmt.Errorf("register certificate failed: %w", err)
 	}
 	if err := m.SaveSession(newSess); err != nil {
 		return nil, nil, fmt.Errorf("save session failed: %w", err)
 	}
 
-	// Refresh server list in background or synchronously
-	_, _ = m.RefreshServers(ctx)
+	// Refresh server list (best-effort) with the same request-scoped
+	// client. The session was just created, so no EnsureValidSession
+	// re-login is needed here; going through RefreshServers would route
+	// this fetch via the shared client instead of the login proxy.
+	if srvs, err := client.FetchServers(ctx, newSess); err == nil {
+		_ = m.saveCachedServers(srvs)
+	}
 
 	// Hot-reload wireproxy if running
 	if m.IsRunning() {
@@ -391,22 +417,6 @@ func (m *Manager) ForceLoginGuest(ctx context.Context, captchaToken string) (*Se
 	}
 
 	return newSess, nil, nil
-}
-
-// ForceLoginGuestWithProxy performs guest login via a specified API proxy URL (e.g. Deno proxy) to bypass datacenter IP CAPTCHA.
-func (m *Manager) ForceLoginGuestWithProxy(ctx context.Context, proxyURL, captchaToken string) (*Session, *CaptchaChallenge, error) {
-	proxyURL = strings.TrimSpace(proxyURL)
-	origURL := m.client.GetBaseURL()
-	if proxyURL != "" {
-		m.client.SetBaseURL(proxyURL)
-	}
-	defer func() {
-		if proxyURL != "" {
-			m.client.SetBaseURL(origURL)
-		}
-	}()
-
-	return m.ForceLoginGuest(ctx, captchaToken)
 }
 
 func (m *Manager) GetClientBaseURL() string {
