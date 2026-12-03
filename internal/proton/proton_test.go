@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,10 +201,13 @@ func TestManager_SelectServerAndRenderConf(t *testing.T) {
 		switch r.URL.Path {
 		case "/auth/v4/sessions":
 			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok", "UID": "uid"})
+			return
 		case "/auth/v4/credentialless":
 			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok2", "UID": "uid2"})
+			return
 		case "/vpn/v1/certificate":
 			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "Certificate": "cert", "ExpirationTime": time.Now().Add(7 * 24 * time.Hour).Unix()})
+			return
 		case "/vpn/v2/logicals":
 			json.NewEncoder(w).Encode(map[string]any{
 				"Code": 1000,
@@ -248,5 +252,64 @@ func TestManager_SelectServerAndRenderConf(t *testing.T) {
 	}
 	if len(conf) == 0 {
 		t.Errorf("empty conf")
+	}
+}
+
+func TestManager_SelectServerNoSilentCountryFallback(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	// Only US Tier 0 servers exist.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/v4/sessions":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok", "UID": "uid"})
+			return
+		case "/auth/v4/credentialless":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok2", "UID": "uid2"})
+			return
+		case "/vpn/v1/certificate":
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "Certificate": "cert", "ExpirationTime": time.Now().Add(7 * 24 * time.Hour).Unix()})
+			return
+		case "/vpn/v2/logicals":
+			json.NewEncoder(w).Encode(map[string]any{
+				"Code": 1000,
+				"LogicalServers": []map[string]any{
+					{
+						"ID": "US-1", "Name": "US-FREE#1", "ExitCountry": "US", "Tier": 0, "Load": 50,
+						"Servers": []map[string]any{{"EntryIP": "1.1.1.1", "X25519PublicKey": "key1", "WGPorts": map[string]any{"UDP": []int{51820}}}},
+					},
+				},
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"Code": 1000})
+	}))
+	defer ts.Close()
+
+	client := proton.NewClient(ts.URL, 5*time.Second)
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:   tempDir,
+		SocksHost: "127.0.0.1",
+		SocksPort: 1080,
+	}, client)
+	ctx := context.Background()
+
+	// Asking for JP must fail loudly, not silently land on a US server.
+	if srv, err := mgr.SelectServer(ctx, "JP", ""); err == nil {
+		t.Fatalf("SelectServer(JP) = %s, want an error naming JP", srv.Name)
+	} else if !strings.Contains(err.Error(), "JP") {
+		t.Fatalf("SelectServer(JP) error = %v, want it to name the requested country", err)
+	}
+
+	// The requested country still works, and empty country still defaults to US.
+	if srv, err := mgr.SelectServer(ctx, "US", ""); err != nil || srv.Name != "US-FREE#1" {
+		t.Fatalf("SelectServer(US) = %v, err = %v", srv, err)
+	}
+	if srv, err := mgr.SelectServer(ctx, "", ""); err != nil || srv.Name != "US-FREE#1" {
+		t.Fatalf("SelectServer(\"\") = %v, err = %v", srv, err)
 	}
 }

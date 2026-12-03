@@ -570,22 +570,42 @@ func (m *Manager) SelectServer(ctx context.Context, country, serverName string) 
 
 	var candidates []Server
 	for _, s := range srvs {
-		if s.Tier == 0 && (targetCC == "" || strings.EqualFold(s.Country, targetCC)) {
+		if s.Tier == 0 && strings.EqualFold(s.Country, targetCC) {
 			candidates = append(candidates, s)
 		}
 	}
 
 	if len(candidates) == 0 {
-		// Fallback: any Tier 0 server
+		// No silent cross-country fallback: connecting to a different
+		// country than requested (e.g. asking for JP and landing on US)
+		// must be an explicit error, not a successful Connect to the
+		// wrong exit. Report which countries do have Tier 0 servers so
+		// the caller can pick another one.
+		var totalTier0 int
+		seen := make(map[string]struct{})
+		var otherCCs []string
 		for _, s := range srvs {
-			if s.Tier == 0 {
-				candidates = append(candidates, s)
+			if s.Tier != 0 {
+				continue
+			}
+			totalTier0++
+			cc := strings.ToUpper(strings.TrimSpace(s.Country))
+			if cc == "" || cc == targetCC {
+				continue
+			}
+			if _, ok := seen[cc]; !ok {
+				seen[cc] = struct{}{}
+				otherCCs = append(otherCCs, cc)
 			}
 		}
-	}
-
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no available Tier 0 Proton servers found")
+		if totalTier0 == 0 {
+			return nil, fmt.Errorf("no available Tier 0 Proton servers found")
+		}
+		sort.Strings(otherCCs)
+		if len(otherCCs) > 5 {
+			otherCCs = otherCCs[:5]
+		}
+		return nil, fmt.Errorf("no Tier 0 Proton servers available in %s (%d Tier 0 servers in other countries: %s)", targetCC, totalTier0, strings.Join(otherCCs, ", "))
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
