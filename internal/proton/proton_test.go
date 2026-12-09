@@ -325,6 +325,117 @@ func TestManager_SelectServerNoSilentCountryFallback(t *testing.T) {
 	}
 }
 
+// TestManager_GetCountriesAndServersRequireLogin: without any session file,
+// the read-only list endpoints must refuse with a "not logged in" error
+// instead of performing an implicit guest login — and must not touch the
+// network or create a session file on disk.
+func TestManager_GetCountriesAndServersRequireLogin(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		json.NewEncoder(w).Encode(map[string]any{"Code": 1000})
+	}))
+	defer ts.Close()
+
+	client := proton.NewClient(ts.URL, 5*time.Second)
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:   tempDir,
+		SocksHost: "127.0.0.1",
+		SocksPort: 1080,
+	}, client)
+	ctx := context.Background()
+
+	if _, err := mgr.GetCountries(ctx); err == nil || !strings.Contains(err.Error(), "未登录") {
+		t.Fatalf("GetCountries without session = %v, want a '未登录' error", err)
+	}
+	if _, err := mgr.GetServers(ctx, "US"); err == nil || !strings.Contains(err.Error(), "未登录") {
+		t.Fatalf("GetServers without session = %v, want a '未登录' error", err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("expected zero Proton API calls without a session, got %d", hits.Load())
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, proton.SessionFileName)); !os.IsNotExist(err) {
+		t.Errorf("expected no session file to be created, stat err = %v", err)
+	}
+}
+
+// TestManager_GetCountriesAndServersWithSession: with a valid session whose
+// certificate is good for 24h, the list endpoints work through the normal
+// refresh path without any guest-login call.
+func TestManager_GetCountriesAndServersWithSession(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "proton_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	var loginHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/v4/sessions", "/auth/v4/credentialless":
+			loginHits.Add(1)
+			json.NewEncoder(w).Encode(map[string]any{"Code": 1000, "AccessToken": "tok", "UID": "uid"})
+			return
+		case "/vpn/v2/logicals":
+			json.NewEncoder(w).Encode(map[string]any{
+				"Code": 1000,
+				"LogicalServers": []map[string]any{
+					{
+						"ID": "US-1", "Name": "US-FREE#1", "ExitCountry": "US", "Tier": 0, "Load": 50,
+						"Servers": []map[string]any{{"EntryIP": "1.1.1.1", "X25519PublicKey": "key1", "WGPorts": map[string]any{"UDP": []int{51820}}}},
+					},
+				},
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"Code": 1000})
+	}))
+	defer ts.Close()
+
+	client := proton.NewClient(ts.URL, 5*time.Second)
+	mgr := proton.NewManager(proton.ManagerConfig{
+		DataDir:   tempDir,
+		SocksHost: "127.0.0.1",
+		SocksPort: 1080,
+	}, client)
+	if err := mgr.SaveSession(&proton.Session{
+		AccessToken:   "tok",
+		RefreshToken:  "rtok",
+		UID:           "uid",
+		AuthMode:      "guest",
+		WGPrivateKey:  "priv",
+		WGCertificate: "cert",
+		CertExpiresAt: time.Now().Add(24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	ctx := context.Background()
+
+	countries, err := mgr.GetCountries(ctx)
+	if err != nil {
+		t.Fatalf("GetCountries with session failed: %v", err)
+	}
+	if len(countries) != 1 || countries[0].Code != "US" {
+		t.Fatalf("GetCountries = %v, want one US entry", countries)
+	}
+	servers, err := mgr.GetServers(ctx, "US")
+	if err != nil {
+		t.Fatalf("GetServers with session failed: %v", err)
+	}
+	if len(servers) != 1 || servers[0].Name != "US-FREE#1" {
+		t.Fatalf("GetServers(US) = %v, want US-FREE#1", servers)
+	}
+	if loginHits.Load() != 0 {
+		t.Errorf("expected no guest-login call with a valid session, got %d", loginHits.Load())
+	}
+}
+
 func TestManager_StartFailsWhenBinaryExits(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "proton_test_*")
 	if err != nil {

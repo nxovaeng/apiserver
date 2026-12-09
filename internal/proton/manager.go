@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -41,6 +42,13 @@ const (
 // DefaultWireproxyStartTimeout bounds how long Start waits for the SOCKS
 // listener to come up before declaring the start failed.
 const DefaultWireproxyStartTimeout = 5 * time.Second
+
+// ErrNotLoggedIn is returned by the read-only list endpoints
+// (GetCountries/GetServers) when no Proton session exists, so merely
+// opening the page or refreshing the lists never triggers an implicit
+// guest login. Login only happens on explicit user actions: guest login,
+// session import, or Connect (which goes through SelectServer).
+var ErrNotLoggedIn = errors.New("未登录：请先在 Proton 出口页点「访客登录」")
 
 // Pinned wireproxy release. Upstream publishes checksums.txt, and the
 // hashes below were verified against it (2026-12-03); they are pinned in
@@ -571,6 +579,19 @@ func (m *Manager) saveCachedServers(srvs []Server) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+// refreshServersIfLoggedIn refreshes the server list, but only when a
+// session already exists. Without a session it fails fast with
+// ErrNotLoggedIn instead of performing an implicit guest login via
+// EnsureValidSession. Used by the read-only list endpoints; explicit
+// actions (Connect via SelectServer, ImportSession) call RefreshServers
+// directly because the user has already opted in.
+func (m *Manager) refreshServersIfLoggedIn(ctx context.Context) ([]Server, error) {
+	if !m.HasValidSession() {
+		return nil, ErrNotLoggedIn
+	}
+	return m.RefreshServers(ctx)
 }
 
 // RefreshServers updates the server cache via Proton API.
@@ -1203,7 +1224,7 @@ func (m *Manager) GetCountries(ctx context.Context) ([]CountrySummary, error) {
 	srvs := m.loadCachedServers()
 	if len(srvs) == 0 {
 		var err error
-		srvs, err = m.RefreshServers(ctx)
+		srvs, err = m.refreshServersIfLoggedIn(ctx)
 		if err != nil && len(srvs) == 0 {
 			return nil, err
 		}
@@ -1257,7 +1278,7 @@ func (m *Manager) GetServers(ctx context.Context, country string) ([]Server, err
 	srvs := m.loadCachedServers()
 	if len(srvs) == 0 {
 		var err error
-		srvs, err = m.RefreshServers(ctx)
+		srvs, err = m.refreshServersIfLoggedIn(ctx)
 		if err != nil && len(srvs) == 0 {
 			return nil, err
 		}
@@ -1294,6 +1315,22 @@ func (m *Manager) ensureWatchdog() {
 	go m.watchdogLoop(ctx)
 }
 
+// certNeedsRenewal reports whether the stored session's WireGuard
+// certificate is missing or expires within 2 hours. A nil session never
+// needs renewal: the watchdog must not trigger an implicit guest login
+// when the user has never logged in (previously the bare
+// `oldExp == 0` check treated "no session at all" as "certificate
+// missing" and logged in on its own).
+func certNeedsRenewal(sess *Session, now int64) bool {
+	if sess == nil {
+		return false
+	}
+	if sess.CertExpiresAt == 0 {
+		return true
+	}
+	return (sess.CertExpiresAt - now) < 7200
+}
+
 func (m *Manager) watchdogLoop(ctx context.Context) {
 	tickerHealth := time.NewTicker(30 * time.Second)
 	tickerCert := time.NewTicker(5 * time.Minute)
@@ -1309,15 +1346,16 @@ func (m *Manager) watchdogLoop(ctx context.Context) {
 				m.checkHealthAndFailover(ctx)
 			}
 		case <-tickerCert.C:
-			// Check if certificate needs renewal (< 2 hours remaining)
+			// Renew the certificate when it is missing or has < 2 hours
+			// left — but only for an existing session. With no session
+			// at all there is nothing to renew and no implicit login.
 			oldSess, _ := m.LoadSession()
 			var oldExp int64
 			if oldSess != nil {
 				oldExp = oldSess.CertExpiresAt
 			}
 
-			now := time.Now().Unix()
-			if oldExp == 0 || (oldExp-now) < 7200 {
+			if certNeedsRenewal(oldSess, time.Now().Unix()) {
 				newSess, err := m.EnsureValidSession(ctx)
 				if err == nil && newSess != nil && newSess.CertExpiresAt != oldExp {
 					// Certificate was renewed! Hot reload wireproxy if currently running

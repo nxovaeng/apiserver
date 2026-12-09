@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,25 +235,13 @@ func TestPVPNService(t *testing.T) {
 		t.Errorf("expected AuthMode = guest before any session, got %s", status.AuthMode)
 	}
 
-	// 2. Test GetCountries
-	countriesResp, err := pvpnSvc.GetCountries(ctx)
-	if err != nil {
-		t.Fatalf("GetCountries failed: %v", err)
+	// 2. GetCountries/GetServers without a session must refuse with a
+	// "not logged in" error instead of auto-logging-in (opt-in login).
+	if _, err := pvpnSvc.GetCountries(ctx); err == nil || !strings.Contains(err.Error(), "未登录") {
+		t.Fatalf("GetCountries without session = %v, want a '未登录' error", err)
 	}
-	if len(countriesResp.Countries) != 2 {
-		t.Fatalf("expected 2 countries, got %d", len(countriesResp.Countries))
-	}
-
-	// 3. Test GetServers
-	serversResp, err := pvpnSvc.GetServers(ctx, "US")
-	if err != nil {
-		t.Fatalf("GetServers failed: %v", err)
-	}
-	if len(serversResp.Servers) != 1 {
-		t.Fatalf("expected 1 US server, got %d", len(serversResp.Servers))
-	}
-	if serversResp.Servers[0].Name != "US-FREE#1" {
-		t.Errorf("expected server name US-FREE#1, got %s", serversResp.Servers[0].Name)
+	if _, err := pvpnSvc.GetServers(ctx, "US"); err == nil || !strings.Contains(err.Error(), "未登录") {
+		t.Fatalf("GetServers without session = %v, want a '未登录' error", err)
 	}
 
 	// 4. Test Connect (with auto-ensuring outbound)
@@ -268,6 +257,26 @@ func TestPVPNService(t *testing.T) {
 	}
 	if connResp.Server != "US-FREE#1" {
 		t.Errorf("expected Connect Server = US-FREE#1, got %s", connResp.Server)
+	}
+
+	// 4b. After the explicit Connect (which logged in), the list
+	// endpoints now work — they only refused before login.
+	countriesResp, err := pvpnSvc.GetCountries(ctx)
+	if err != nil {
+		t.Fatalf("GetCountries after connect failed: %v", err)
+	}
+	if len(countriesResp.Countries) != 2 {
+		t.Fatalf("expected 2 countries, got %d", len(countriesResp.Countries))
+	}
+	serversResp, err := pvpnSvc.GetServers(ctx, "US")
+	if err != nil {
+		t.Fatalf("GetServers after connect failed: %v", err)
+	}
+	if len(serversResp.Servers) != 1 {
+		t.Fatalf("expected 1 US server, got %d", len(serversResp.Servers))
+	}
+	if serversResp.Servers[0].Name != "US-FREE#1" {
+		t.Errorf("expected server name US-FREE#1, got %s", serversResp.Servers[0].Name)
 	}
 
 	// 5. Verify outbound exists in DB
