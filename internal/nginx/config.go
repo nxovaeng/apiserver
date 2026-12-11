@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gorm.io/gorm"
@@ -15,6 +16,11 @@ import (
 	applogger "xray-panel-server/internal/logger"
 	"xray-panel-server/internal/models"
 )
+
+// StreamConfigFileName is the single managed stream file in stream_dir.
+// One file for all SNI routes: adding an inbound in the panel regenerates
+// this file on Apply, so nobody hand-edits nginx.conf per inbound.
+const StreamConfigFileName = "xray-panel-stream.conf"
 
 const ManagedHeader = "# Managed by Xray Panel"
 
@@ -183,6 +189,10 @@ func (g *ConfigGenerator) writeConfig(filename string, content string) error {
 }
 
 // GeneratePanelConfig generates Nginx reverse proxy config for the panel API itself.
+// The http server listens on the internal 127.0.0.1:8443; public 443 is owned
+// by the stream server, which forwards the panel SNI to 8443 (see
+// SyncStreamConfig). The panel domain is passed as an extra HTTP domain so
+// its stream route survives even though it has no DB row.
 func (g *ConfigGenerator) GeneratePanelConfig(domain, certPath, keyPath, listenAddr string) error {
 	parts := strings.Split(listenAddr, ":")
 	port := parts[len(parts)-1]
@@ -200,7 +210,10 @@ func (g *ConfigGenerator) GeneratePanelConfig(domain, certPath, keyPath, listenA
 	}
 
 	filename := filepath.Join(g.configDir, fmt.Sprintf("%s.conf", domain))
-	return g.writeConfig(filename, buf.String())
+	if err := g.writeConfig(filename, buf.String()); err != nil {
+		return err
+	}
+	return g.SyncStreamConfig(domain)
 }
 
 // SpeedtestConfigPath is the managed nginx config file for the speedtest
@@ -225,8 +238,7 @@ func (g *ConfigGenerator) WriteSpeedtestConfig(domain, subpath, filePath, certPa
 }
 
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+    listen 127.0.0.1:8443 ssl;
     http2 on;
     server_name %s;
 
@@ -282,6 +294,10 @@ server {
 	if err := g.writeConfig(g.SpeedtestConfigPath(), content); err != nil {
 		return err
 	}
+	// Speedtest domain is an HTTP domain: add its stream route to 8443.
+	if err := g.SyncStreamConfig(domain); err != nil {
+		return err
+	}
 	return g.TestConfig()
 }
 
@@ -298,117 +314,264 @@ func (g *ConfigGenerator) RemoveSpeedtestConfig() error {
 	if err := os.Remove(path); err != nil {
 		return err
 	}
+	// Drop the speedtest domain's stream route as well.
+	if err := g.SyncStreamConfig(); err != nil {
+		return err
+	}
 	return g.TestConfig()
 }
 
-// GenerateHTTPConfig generates Nginx HTTP server blocks for enabled inbounds with domains.
-func (g *ConfigGenerator) GenerateHTTPConfig(inbounds []models.Inbound) error {
-	domainInbounds := make(map[string][]models.Inbound)
-	for _, i := range inbounds {
-		if i.Domain != nil {
-			domain := i.Domain.Domain
-			if i.ActualDomain != "" {
-				domain = i.ActualDomain
+// StreamConfigPath is the single managed stream file in stream_dir.
+func (g *ConfigGenerator) StreamConfigPath() string {
+	return filepath.Join(g.streamDir, StreamConfigFileName)
+}
+
+// effectiveInboundDomain returns the domain an inbound is reached at:
+// the generated ActualDomain (e.g. a random subdomain for a wildcard
+// domain) wins over the Domain row itself.
+func effectiveInboundDomain(inb models.Inbound) string {
+	if d := strings.TrimSpace(inb.ActualDomain); d != "" {
+		return d
+	}
+	if inb.Domain != nil {
+		return strings.TrimSpace(inb.Domain.Domain)
+	}
+	return ""
+}
+
+// validStreamDomain rejects values that would break out of the nginx map
+// (whitespace, delimiters, template or variable syntax). Wildcards are
+// allowed only as a leading "*.".
+func validStreamDomain(domain string) bool {
+	if domain == "" || strings.ContainsAny(domain, " \t\r\n;{}$'\"\\<>") {
+		return false
+	}
+	if !strings.Contains(domain, ".") {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || label == "*" {
+			continue
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
 			}
-			domainInbounds[domain] = append(domainInbounds[domain], i)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
 		}
 	}
+	return true
+}
 
-	for domain, grp := range domainInbounds {
-		conf := g.buildServerBlock(domain, grp)
-		filename := filepath.Join(g.configDir, fmt.Sprintf("%s.conf", domain))
+// GenerateStreamConfig writes the single L4 SNI passthrough file for the
+// given enabled inbounds and HTTP domains.
+//
+//   - Each inbound domain maps by SNI to its xray TCP loopback port
+//     (127.0.0.1:<port>). Xray terminates TLS itself for that domain, so
+//     there is no Nginx http server block for node domains anymore. UDS
+//     inbounds and inbounds without a usable TCP port are skipped with a
+//     warning: the stream server cannot route to a Unix socket via a map.
+//   - Each httpDomain (panel / subscription / API / speedtest) maps to the
+//     internal http listener (127.0.0.1:8443), which terminates TLS for it.
+//   - A domain that maps to two different upstreams is a hard error
+//     (fail-closed): one SNI can only go to one place, so a subscription /
+//     API domain must not share a node domain.
+//
+// Adding an inbound in the panel only regenerates this one file on Apply;
+// nobody hand-edits nginx.conf per inbound.
+func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDomains []string) error {
+	if strings.TrimSpace(g.streamDir) == "" {
+		return fmt.Errorf("nginx stream_dir is not configured")
+	}
 
-		if err := g.writeConfig(filename, conf); err != nil {
+	routes := make([]streamRouteData, 0, len(inbounds)+len(httpDomains))
+	seen := make(map[string]string, len(routes))
+	add := func(domain, upstream string) error {
+		domain = strings.TrimSpace(domain)
+		if domain == "" {
+			return nil
+		}
+		if !validStreamDomain(domain) {
+			return fmt.Errorf("invalid SNI domain %q for stream map", domain)
+		}
+		key := strings.ToLower(domain)
+		if prev, ok := seen[key]; ok {
+			if prev != upstream {
+				return fmt.Errorf("stream SNI conflict: domain %s maps to both %s and %s; use a separate domain for the HTTP endpoint", domain, prev, upstream)
+			}
+			return nil
+		}
+		seen[key] = upstream
+		routes = append(routes, streamRouteData{Domain: domain, Upstream: upstream})
+		return nil
+	}
+
+	for _, inb := range inbounds {
+		if !inb.Enabled || inb.Domain == nil {
+			continue
+		}
+		domain := effectiveInboundDomain(inb)
+		if domain == "" {
+			continue
+		}
+		if inb.Port <= 0 {
+			applogger.Warn("skipping stream route for inbound %s (%s): no TCP port, UDS inbounds cannot be SNI-routed; set a TCP port", inb.Tag, domain)
+			continue
+		}
+		if err := add(domain, fmt.Sprintf("127.0.0.1:%d", inb.Port)); err != nil {
 			return err
 		}
-
-		for _, inbound := range grp {
-			if err := g.recordConfig(inbound.ID, domain, filename, "http"); err != nil {
-				applogger.Warn("failed to record nginx config for inbound %s: %v", inbound.ID, err)
-			}
+	}
+	for _, d := range httpDomains {
+		if err := add(d, InternalHTTPAddr); err != nil {
+			return err
 		}
 	}
 
+	sort.Slice(routes, func(i, j int) bool { return routes[i].Domain < routes[j].Domain })
+
+	var buf bytes.Buffer
+	if err := streamConfigTmpl.Execute(&buf, streamTmplData{Routes: routes}); err != nil {
+		return fmt.Errorf("failed to execute stream template: %w", err)
+	}
+
+	filename := g.StreamConfigPath()
+	if err := g.writeConfig(filename, buf.String()); err != nil {
+		return err
+	}
+	if err := g.recordConfig("", "", filename, "stream"); err != nil {
+		applogger.Warn("failed to record nginx stream config: %v", err)
+	}
 	return nil
 }
 
-func (g *ConfigGenerator) buildServerBlock(domain string, inbounds []models.Inbound) string {
-	data := inboundsTmplData{
-		Domain: domain,
+// collectHTTPDomains returns the HTTP domains that must reach the internal
+// http listener: subscription / API / speedtest from settings, standalone
+// endpoint rows, and server_name values of existing managed conf.d files
+// (the panel file written via CLI has no DB row). Domains already owned by
+// a node inbound are excluded here; a genuine sub/API-vs-node collision is
+// caught by GenerateStreamConfig when the caller passes them explicitly.
+func (g *ConfigGenerator) collectHTTPDomains(exclude map[string]bool) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" || seen[strings.ToLower(d)] || exclude[strings.ToLower(d)] {
+			return
+		}
+		seen[strings.ToLower(d)] = true
+		out = append(out, d)
 	}
 
 	if g.db != nil {
 		if models.GetSubNginxEnabled(g.db) {
-			subDom := models.GetSubDomain(g.db)
-			if subDom != "" && strings.EqualFold(domain, subDom) {
-				data.SubPath = models.GetSubPath(g.db)
-				data.PanelTarget = g.panelTarget()
-			}
+			add(models.GetSubDomain(g.db))
 		}
 		if models.GetAPINginxEnabled(g.db) {
-			apiDom := models.GetAPIDomain(g.db)
-			if apiDom != "" && strings.EqualFold(domain, apiDom) {
-				data.ExposeAPI = true
-				data.PanelTarget = g.panelTarget()
-			}
+			add(models.GetAPIDomain(g.db))
 		}
 		if models.GetSettingValue(g.db, "speedtest_enabled", "false") == "true" {
-			speedDom := strings.TrimSpace(models.GetSettingValue(g.db, "speedtest_domain", ""))
-			if speedDom != "" && strings.EqualFold(domain, speedDom) {
-				subPath := models.GetSettingValue(g.db, "speedtest_subpath", "/speedtest")
-				if !strings.HasPrefix(subPath, "/") {
-					subPath = "/" + subPath
-				}
-				data.SpeedtestSubPath = strings.TrimRight(subPath, "/")
-				data.SpeedtestFilePath = filepath.Join(g.SpeedtestFileDir(), "50mb.bin")
+			add(models.GetSettingValue(g.db, "speedtest_domain", ""))
+		}
+		var rows []models.NginxConfig
+		if err := g.db.Where("config_type IN ?", []string{"subscription", "api", "endpoint"}).Find(&rows).Error; err == nil {
+			for _, r := range rows {
+				add(r.Domain)
 			}
 		}
 	}
 
-	if len(inbounds) > 0 && inbounds[0].Domain != nil {
-		d := inbounds[0].Domain
-		data.HasCert = true
-		data.CertPath = d.CertPath
-		data.KeyPath = d.KeyPath
+	if entries, err := os.ReadDir(g.configDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
+				continue
+			}
+			p := filepath.Join(g.configDir, e.Name())
+			if !g.isManagedFile(p) {
+				continue
+			}
+			add(parseServerName(p))
+		}
 	}
+	return out
+}
 
-	var locations []inboundLocationData
-	for _, i := range inbounds {
-		var grpcUpstream, httpUpstream string
-		if i.UseUDS {
-			sockPath := i.SocketPath(g.socketDir)
-			grpcUpstream = fmt.Sprintf("grpc://unix:%s", sockPath)
-			httpUpstream = fmt.Sprintf("http://unix:%s", sockPath)
-		} else {
-			grpcUpstream = fmt.Sprintf("grpc://127.0.0.1:%d", i.Port)
-			httpUpstream = fmt.Sprintf("http://127.0.0.1:%d", i.Port)
-		}
-
-		loc := inboundLocationData{
-			Tag:          i.Tag,
-			ActualDomain: i.ActualDomain,
-			IsGRPC:       i.IsGRPC(),
-			IsXHTTP:      i.IsXHTTP(),
-			IsWS:         i.IsWS(),
-			ServiceName:  i.ServiceName,
-			Path:         i.Path,
-		}
-
-		if loc.IsGRPC {
-			loc.Upstream = grpcUpstream
-		} else if loc.IsXHTTP || loc.IsWS {
-			loc.Upstream = httpUpstream
-		}
-		locations = append(locations, loc)
-	}
-	data.Inbounds = locations
-
-	var buf bytes.Buffer
-	if err := inboundsConfigTmpl.Execute(&buf, data); err != nil {
+// parseServerName returns the first server_name in an nginx file, or "".
+func parseServerName(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
 		return ""
 	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "server_name ") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "server_name "))
+		if len(fields) == 0 {
+			return ""
+		}
+		return strings.TrimSuffix(fields[0], ";")
+	}
+	return ""
+}
 
-	return buf.String()
+// SyncStreamConfig regenerates the stream file from DB state: enabled
+// inbounds plus all HTTP domains, plus any extra HTTP domains passed in
+// (e.g. the panel domain from the CLI, which has no DB row).
+func (g *ConfigGenerator) SyncStreamConfig(extraHTTPDomains ...string) error {
+	var inbounds []models.Inbound
+	if g.db != nil {
+		if err := g.db.Preload("Domain").Where("enabled = ?", true).Order("id ASC").Find(&inbounds).Error; err != nil {
+			return err
+		}
+	}
+	exclude := make(map[string]bool)
+	for _, inb := range inbounds {
+		if d := effectiveInboundDomain(inb); d != "" {
+			exclude[strings.ToLower(d)] = true
+		}
+	}
+	httpDomains := g.collectHTTPDomains(exclude)
+	httpDomains = append(httpDomains, extraHTTPDomains...)
+	return g.GenerateStreamConfig(inbounds, httpDomains)
+}
+
+// RemoveLegacyInboundHTTPConfigs deletes the old per-domain http 443 files
+// for node inbounds (written by the pre-stream generator). Domains in
+// keepDomains (standalone HTTP endpoints) are left alone: SyncEndpointProxies
+// overwrites them with the internal 8443 version. Call after the stream
+// file is written, before nginx -t: a leftover http server on 443 would
+// conflict with the stream listener on the same port.
+func (g *ConfigGenerator) RemoveLegacyInboundHTTPConfigs(inbounds []models.Inbound, keepDomains []string) error {
+	keep := make(map[string]bool, len(keepDomains))
+	for _, d := range keepDomains {
+		keep[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	for _, inb := range inbounds {
+		domain := effectiveInboundDomain(inb)
+		if domain == "" || keep[strings.ToLower(domain)] {
+			continue
+		}
+		filename := filepath.Join(g.configDir, fmt.Sprintf("%s.conf", domain))
+		if _, err := os.Stat(filename); err != nil {
+			continue
+		}
+		if !g.isManagedFile(filename) {
+			continue
+		}
+		if err := os.Remove(filename); err != nil {
+			return err
+		}
+		if g.db != nil {
+			_ = g.db.Where("inbound_id = ? AND config_path = ?", inb.ID, filename).Delete(&models.NginxConfig{}).Error
+		}
+	}
+	return nil
 }
 
 // EndpointProxySpec describes standalone HTTPS Nginx reverse proxy routing for a domain.

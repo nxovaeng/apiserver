@@ -97,12 +97,41 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		return g.generateWireGuardInbound(inbound)
 	}
 
+	// Stream SNI mode: an inbound bound to a domain terminates TLS itself.
+	// Nginx stream only forwards the raw TLS bytes (SNI routing); it never
+	// decrypts, so xray must hold the certificate and speak TLS/H2 on a
+	// TCP loopback port. UDS cannot be the target of an SNI map, so a
+	// domain-bound inbound always uses TCP, regardless of UseUDS.
+	// Inbounds without a domain keep the old behaviour (security none,
+	// UDS or TCP loopback as configured).
+	var tlsCert, tlsKey, serverName string
+	if inbound.Domain != nil {
+		if d := strings.TrimSpace(inbound.ActualDomain); d != "" {
+			serverName = d
+		} else {
+			serverName = strings.TrimSpace(inbound.Domain.Domain)
+		}
+		serverName = strings.TrimPrefix(serverName, "*.")
+		tlsCert = strings.TrimSpace(inbound.Domain.CertPath)
+		tlsKey = strings.TrimSpace(inbound.Domain.KeyPath)
+	}
+	tlsEnabled := tlsCert != "" && tlsKey != ""
+	if inbound.Domain != nil && !tlsEnabled {
+		return nil, fmt.Errorf("inbound %q: domain %q has no TLS certificate; upload or issue a certificate before applying (stream SNI mode terminates TLS in xray)", inbound.Tag, serverName)
+	}
+
 	listen := inbound.Listen
 	if listen == "" {
 		listen = "127.0.0.1"
 	}
 	var port interface{} = inbound.Port
-	if inbound.UseUDS {
+	if tlsEnabled {
+		if inbound.Port <= 0 {
+			return nil, fmt.Errorf("inbound %q: stream SNI mode requires a TCP port for domain %q; set a port and disable UDS", inbound.Tag, serverName)
+		}
+		listen = "127.0.0.1"
+		port = inbound.Port
+	} else if inbound.UseUDS {
 		listen = inbound.SocketPath(g.socketDir) + ",0666"
 		port = 0
 	}
@@ -133,6 +162,18 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 
 	streamSettings := &StreamSettings{
 		Security: "none",
+	}
+	if tlsEnabled {
+		alpn := []string{"h2", "http/1.1"}
+		if inbound.Transport == models.TransportGRPC {
+			alpn = []string{"h2"}
+		}
+		streamSettings.Security = "tls"
+		streamSettings.TLSSettings = &TLSSettings{
+			ServerName:   serverName,
+			ALPN:         alpn,
+			Certificates: []TLSCert{{CertificateFile: tlsCert, KeyFile: tlsKey}},
+		}
 	}
 
 	switch inbound.Transport {

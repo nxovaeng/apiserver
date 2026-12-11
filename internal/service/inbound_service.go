@@ -166,6 +166,15 @@ func (s *InboundService) Create(req dto.UpsertInboundRequest) (*dto.InboundDTO, 
 			}
 			inb.DomainID = domainID
 			inb.ActualDomain = actualDomain
+			// Stream SNI mode: a domain-bound inbound terminates TLS in
+			// xray, so it needs a real TCP loopback port. UDS cannot be
+			// the target of the nginx SNI map.
+			if inb.UseUDS || inb.Port <= 0 || inb.Port < 1024 || inb.Port > 65535 {
+				inb.UseUDS = false
+				if inb.Port <= 0 || inb.Port < 1024 || inb.Port > 65535 {
+					inb.Port = randomPort(10000, 60000)
+				}
+			}
 		}
 	}
 
@@ -294,6 +303,14 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 				existing.ActualDomain = actualDomain
 			}
 			existing.DomainID = domainID
+			// Stream SNI mode: a domain-bound inbound terminates TLS in
+			// xray, so it needs a real TCP loopback port (see Create).
+			if existing.UseUDS || existing.Port <= 0 || existing.Port < 1024 || existing.Port > 65535 {
+				existing.UseUDS = false
+				if existing.Port <= 0 || existing.Port < 1024 || existing.Port > 65535 {
+					existing.Port = randomPort(10000, 60000)
+				}
+			}
 		} else {
 			existing.DomainID = ""
 			existing.ActualDomain = ""

@@ -197,7 +197,7 @@ func TestSpeedtestHTTPSConfig(t *testing.T) {
 
 	// Verify HTTPS directives
 	for _, expected := range []string{
-		"listen 443 ssl;",
+		"listen 127.0.0.1:8443 ssl;",
 		"server_name speed.example.com;",
 		"ssl_certificate " + certPath,
 		"ssl_certificate_key " + keyPath,

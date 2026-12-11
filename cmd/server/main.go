@@ -14,7 +14,6 @@ import (
 	"xray-panel-server/internal/database"
 	"xray-panel-server/internal/dto"
 	"xray-panel-server/internal/logger"
-	"xray-panel-server/internal/models"
 	"xray-panel-server/internal/nginx"
 	"xray-panel-server/internal/service"
 )
@@ -239,11 +238,7 @@ func cmdNginx(args []string) {
 		ng.SetSocketDir(cfg.Xray.SocketDir)
 		ng.SetPanelListen(cfg.Server.Listen)
 
-		var inbounds []models.Inbound
-		if err := db.Preload("Domain").Where("enabled = ?", true).Find(&inbounds).Error; err != nil {
-			logger.Fatal("查询入站配置失败: %v", err)
-		}
-		if err := ng.GenerateHTTPConfig(inbounds); err != nil {
+		if err := ng.SyncStreamConfig(); err != nil {
 			logger.Fatal("生成 Nginx 配置失败: %v", err)
 		}
 		fmt.Println("Nginx 配置已同步生成")

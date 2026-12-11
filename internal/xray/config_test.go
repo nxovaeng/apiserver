@@ -231,3 +231,82 @@ func TestCNIPFallbackRule(t *testing.T) {
 		}
 	}
 }
+
+func TestInboundWithDomainTerminatesTLS(t *testing.T) {
+	gen := xray.NewGenerator().
+		SetUsers([]models.User{{ID: "u1", UUID: "11111111-1111-1111-1111-111111111111", Enabled: true}}).
+		SetInbounds([]models.Inbound{
+			{
+				ID: "in-tls", Tag: "vless-xhttp", Protocol: models.ProtocolVLESS,
+				Transport: models.TransportXHTTP, Path: "/x", Port: 18443,
+				UseUDS: true, Enabled: true,
+				Domain: &models.Domain{Domain: "node.example.com", CertPath: "/etc/ssl/node.crt", KeyPath: "/etc/ssl/node.key"},
+			},
+			{
+				ID: "in-wild", Tag: "vless-wild", Protocol: models.ProtocolVLESS,
+				Transport: models.TransportXHTTP, Path: "/x", Port: 18444,
+				Enabled: true, ActualDomain: "abc123.example.com",
+				Domain: &models.Domain{Domain: "*.example.com", IsWildcard: true, CertPath: "/etc/ssl/wild.crt", KeyPath: "/etc/ssl/wild.key"},
+			},
+			{
+				ID: "in-grpc", Tag: "vless-grpc", Protocol: models.ProtocolVLESS,
+				Transport: models.TransportGRPC, ServiceName: "svc", Port: 18445,
+				Enabled: true,
+				Domain:  &models.Domain{Domain: "grpc.example.com", CertPath: "/etc/ssl/grpc.crt", KeyPath: "/etc/ssl/grpc.key"},
+			},
+		})
+
+	cfg, err := gen.Generate()
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	// api inbound + 3 = 4
+	if len(cfg.Inbounds) != 4 {
+		t.Fatalf("expected 4 inbounds, got %d", len(cfg.Inbounds))
+	}
+
+	// XHTTP with a domain: TLS in xray, TCP loopback (UDS ignored), cert by SNI.
+	xhttp := cfg.Inbounds[1]
+	if xhttp.StreamSettings.Security != "tls" {
+		t.Errorf("expected security tls, got %q", xhttp.StreamSettings.Security)
+	}
+	if xhttp.Listen != "127.0.0.1" || xhttp.Port != 18443 {
+		t.Errorf("expected TCP 127.0.0.1:18443, got listen=%s port=%v", xhttp.Listen, xhttp.Port)
+	}
+	tls := xhttp.StreamSettings.TLSSettings
+	if tls == nil || tls.ServerName != "node.example.com" {
+		t.Fatalf("expected TLS serverName node.example.com, got %+v", tls)
+	}
+	if len(tls.ALPN) != 2 || tls.ALPN[0] != "h2" || tls.ALPN[1] != "http/1.1" {
+		t.Errorf("expected ALPN [h2 http/1.1], got %v", tls.ALPN)
+	}
+	if len(tls.Certificates) != 1 || tls.Certificates[0].CertificateFile != "/etc/ssl/node.crt" || tls.Certificates[0].KeyFile != "/etc/ssl/node.key" {
+		t.Errorf("expected node cert, got %+v", tls.Certificates)
+	}
+
+	// Wildcard domain: ServerName is the generated subdomain, not "*.".
+	wild := cfg.Inbounds[2]
+	if wild.StreamSettings.TLSSettings == nil || wild.StreamSettings.TLSSettings.ServerName != "abc123.example.com" {
+		t.Errorf("expected wildcard ServerName abc123.example.com, got %+v", wild.StreamSettings.TLSSettings)
+	}
+
+	// gRPC with a domain: TLS with h2-only ALPN.
+	grpc := cfg.Inbounds[3]
+	if grpc.StreamSettings.Security != "tls" {
+		t.Errorf("expected security tls for grpc, got %q", grpc.StreamSettings.Security)
+	}
+	if len(grpc.StreamSettings.TLSSettings.ALPN) != 1 || grpc.StreamSettings.TLSSettings.ALPN[0] != "h2" {
+		t.Errorf("expected ALPN [h2] for grpc, got %v", grpc.StreamSettings.TLSSettings.ALPN)
+	}
+}
+
+func TestInboundWithDomainButNoCertFails(t *testing.T) {
+	gen := xray.NewGenerator().SetInbounds([]models.Inbound{
+		{ID: "in-nocert", Tag: "vless-xhttp", Protocol: models.ProtocolVLESS,
+			Transport: models.TransportXHTTP, Path: "/x", Port: 18443, Enabled: true,
+			Domain: &models.Domain{Domain: "node.example.com"}},
+	})
+	if _, err := gen.Generate(); err == nil {
+		t.Errorf("expected error for domain-bound inbound without a certificate")
+	}
+}

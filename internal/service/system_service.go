@@ -308,8 +308,16 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 	if err := db.Preload("Domain").Where("enabled = ?", true).Order("id ASC").Find(&inbounds).Error; err != nil {
 		return info, NewInternalError("Failed to load inbounds for Nginx sync", err)
 	}
-	if err := nginxGen.GenerateHTTPConfig(inbounds); err != nil {
-		return info, NewSystemCommandError("Failed to generate Nginx HTTP config: "+err.Error(), err)
+
+	// Stream SNI mode: one SNI can only go to one upstream, so a
+	// subscription / API domain must not share a node domain. The old HTTP
+	// generator merged them into one server block; the stream generator
+	// cannot, and silently dropping the endpoint would be worse than
+	// failing loudly here.
+	if models.GetSettingValue(db, "speedtest_enabled", "false") == "true" {
+		if speedDom := strings.TrimSpace(models.GetSettingValue(db, "speedtest_domain", "")); speedDom != "" && hasInboundForDomain(inbounds, speedDom) {
+			return info, NewValidationError("测速域名 " + speedDom + " 与节点域名相同：stream SNI 模式下一个域名只能去一个地方，请给测速用单独的域名")
+		}
 	}
 
 	standalone := make(map[string]nginx.EndpointProxySpec)
@@ -320,7 +328,7 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 
 	resolveStandalone := func(targetKey, domain, label string) (*models.Domain, bool, error) {
 		if hasInboundForDomain(inbounds, domain) {
-			return nil, true, nil
+			return nil, false, NewValidationError(label + " " + domain + " 与节点域名相同：stream SNI 模式下一个域名只能去一个地方，请给" + label + "用单独的域名")
 		}
 		certDom, err := findMatchingDomainCert(db, domain)
 		if err != nil {
@@ -340,14 +348,11 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 	subDomain := models.GetSubDomain(db)
 	subPath := models.GetSubPath(db)
 	if models.GetSubNginxEnabled(db) && subDomain != "" {
-		certDom, shared, err := resolveStandalone("sub", subDomain, "订阅域名")
+		certDom, _, err := resolveStandalone("sub", subDomain, "订阅域名")
 		if err != nil {
 			return info, err
 		}
-		if shared {
-			info.SubMatchedCert = subDomain
-			info.SubConfigPath = filepath.Join(configDir, subDomain+".conf")
-		} else if certDom != nil {
+		if certDom != nil {
 			info.SubMatchedCert = certDom.Domain
 			k := strings.ToLower(subDomain)
 			spec := standalone[k]
@@ -361,14 +366,11 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 
 	apiDomain := models.GetAPIDomain(db)
 	if models.GetAPINginxEnabled(db) && apiDomain != "" {
-		certDom, shared, err := resolveStandalone("api", apiDomain, "API 域名")
+		certDom, _, err := resolveStandalone("api", apiDomain, "API 域名")
 		if err != nil {
 			return info, err
 		}
-		if shared {
-			info.APIMatchedCert = apiDomain
-			info.APIConfigPath = filepath.Join(configDir, apiDomain+".conf")
-		} else if certDom != nil {
+		if certDom != nil {
 			info.APIMatchedCert = certDom.Domain
 			k := strings.ToLower(apiDomain)
 			spec := standalone[k]
@@ -393,6 +395,22 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 		if p, ok := written[strings.ToLower(apiDomain)]; ok {
 			info.APIConfigPath = p
 		}
+	}
+
+	// Stream SNI file: node domains -> xray TCP ports, HTTP endpoints ->
+	// internal 127.0.0.1:8443. Regenerated on every sync, so adding an
+	// inbound in the panel needs no hand-edit of nginx.conf.
+	if err := nginxGen.SyncStreamConfig(); err != nil {
+		return info, NewSystemCommandError("生成 Nginx stream 配置失败: "+err.Error(), err)
+	}
+	// Drop the old per-domain http 443 files for node inbounds; a leftover
+	// http server on 443 would conflict with the stream listener.
+	keepDomains := make([]string, 0, len(standalone))
+	for dom := range standalone {
+		keepDomains = append(keepDomains, dom)
+	}
+	if err := nginxGen.RemoveLegacyInboundHTTPConfigs(inbounds, keepDomains); err != nil {
+		return info, NewSystemCommandError("清理旧节点 Nginx HTTP 配置失败: "+err.Error(), err)
 	}
 
 	if err := nginxGen.TestConfig(); err != nil {

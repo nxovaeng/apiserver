@@ -260,9 +260,22 @@ func TestDomainsInboundsAndNginxLifecycle(t *testing.T) {
 		t.Fatalf("expected generated random subdomain for wildcard cert, got %q", inb.ActualDomain)
 	}
 
+	// Stream mode: no per-domain http 443 file for a node domain. The SNI
+	// route lives in the single stream file instead.
 	nginxFile := filepath.Join(cfg.Nginx.ConfigDir, inb.ActualDomain+".conf")
-	if _, err := os.Stat(nginxFile); err != nil {
-		t.Fatalf("expected generated nginx config file %s: %v", nginxFile, err)
+	if _, err := os.Stat(nginxFile); !os.IsNotExist(err) {
+		t.Fatalf("expected no per-domain http config file %s in stream mode", nginxFile)
+	}
+	streamFile := filepath.Join(cfg.Nginx.StreamDir, nginx.StreamConfigFileName)
+	streamBytes, err := os.ReadFile(streamFile)
+	if err != nil {
+		t.Fatalf("expected generated nginx stream config file %s: %v", streamFile, err)
+	}
+	if !strings.Contains(string(streamBytes), inb.ActualDomain+" 127.0.0.1:") {
+		t.Fatalf("expected stream config to route %s to the inbound port, got:\n%s", inb.ActualDomain, string(streamBytes))
+	}
+	if inb.UseUDS || inb.Port <= 0 {
+		t.Fatalf("expected domain-bound inbound to use a TCP port, not UDS: %+v", inb)
 	}
 
 	// Create WireGuard inbound & verify secret preservation on update

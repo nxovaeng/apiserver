@@ -93,7 +93,7 @@ xray-panel-server version
 - `auth.bootstrap_tokens`: 可选静态引导 Token 列表（格式 `xrp_...`）。
 - `auth.fail_limit` / `auth.fail_window_minutes`: IP 认证失败限流阈值与滑窗分钟数。
 - `xray.socket_dir`: 默认 `"/dev/shm"`，用于高性能 UDS 入站监听。
-- `nginx.config_dir` / `nginx.cert_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`）及 ACME 证书扫描目录（`nginx.stream_dir` 为预留配置项，当前版本不生成 `stream` 配置）。
+- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书扫描目录，以及 stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`）。
 
 ## SSH 隧道接入（服务端要求与排查）
 
@@ -113,11 +113,13 @@ xray-panel-server version
 
 ## Nginx 与共用 443 端口说明
 
-1. **当前生成机制**：[`internal/nginx`](internal/nginx/templates.go) **仅在 Nginx `http` 块（`/etc/nginx/conf.d/<domain>.conf`）生成 `server { listen 443 ssl; http2 on; ... }`**，通过 TLS SNI + HTTP `location`（XHTTP / WebSocket / gRPC）反代到 Xray 的 UDS 或 `127.0.0.1` 端口，**不会写入 `stream.d` 配置**。
-2. **与现有站点共用 443**：
-   - **不同子域名（推荐）**：只要服务器原有网站与节点域名不同（如 `www.example.com` 与 `node.example.com`），Nginx `http` 块原生支持多个 `server { listen 443 ssl; }` 共用 443 端口。
-   - **同域名且已有手写配置文件**：出于安全考虑，本程序不会覆盖首行没有 `# Managed by Xray Panel` 标记的既有配置文件；此时请勿在入站中绑定该域名，改为在入站设置 **自定义 SNI**，并在你现有的 `nginx` `server` 块中手动添加对应 `location` 反代。
-   - **关于 Nginx `stream` 443 分流**：在同一台机器上，Nginx 的 `stream { listen 443; }` 与 `http { listen 443 ssl; }` **无法同时监听 443**（端口占用冲突）。如果确实需要 `stream` 做 L4 SNI 分流，必须把**所有** HTTP `server` 块改为监听内网端口（如 `127.0.0.1:444`），再由自定义 `stream` 接管 443；本程序暂不自动接管 `stream` 配置。
+1. **当前生成机制（stream SNI 模式）**：[`internal/nginx`](internal/nginx/templates.go) 在 `stream_dir` 生成**单个** `xray-panel-stream.conf`：`map $ssl_preread_server_name` 按 SNI 分流，节点域名直通 Xray 的 `127.0.0.1:<port>`（Xray 自己终结 TLS，见下），面板 / 订阅 / API / 测速域名转到内网 HTTP `127.0.0.1:8443`。面板里加一个入站，Apply 时自动重生成这一个文件，**不用手改 `nginx.conf`**。
+   - **前置要求**：Nginx 须带 `--with-stream` 与 `--with-stream_ssl_preread_module`（Debian/Ubuntu 装 `nginx-full` 即有，`nginx -V` 核对）；主 `nginx.conf` 顶层须有 `stream { include /etc/nginx/stream.d/*.conf; }`，否则 stream 文件不会被加载。
+   - **Xray 侧**：绑定了域名 + 证书的入站改为 `security: tls`（`serverName` 为该入站域名，ALPN `h2,http/1.1`，gRPC 为 `h2`），监听强制为 TCP `127.0.0.1:<port>`——UDS 不能作为 SNI map 的目标，绑定域名时会自动分配 TCP 端口。没有域名的入站保持原样（`security: none`，UDS 或 TCP 回环）。
+2. **与现有站点共用 443**：`stream` 占了 443，任何 `http` server 都不能再 `listen 443`，只能走内网 `8443` 再由 stream 转发。
+   - **节点域名与订阅 / API / 测速域名必须不同**：一个 SNI 只能去一个地方，同名会在 Apply 时报错。订阅与 API 可以共用一个域名（都去 `8443`，在同一个文件里合并）。
+   - **同域名且已有手写配置文件**：出于安全考虑，本程序不会覆盖首行没有 `# Managed by Xray Panel` 标记的既有配置文件；此时请勿在入站中绑定该域名，改为在入站设置 **自定义 SNI**。
+3. **从旧 HTTP 反代版升级**：下一次 Apply 会自动删掉节点域名旧的 `conf.d/<域名>.conf`（http 443），并把有域名的入站改成 Xray TLS 终结 + TCP 回环端口（原来走 UDS 的入站会被分配一个 TCP 端口）。升级前确认：有域名的入站都有证书（无证书的域名入站 Apply 会报错），且 `nginx.conf` 已加 `stream` include。升级后验证：`openssl s_client -connect <IP>:443 -servername <节点域名>` 应返回该域名的证书，空闲 2 分钟不断连。
 
 ## 目录结构
 
@@ -134,7 +136,7 @@ xray-panel-server/
 │   ├── geodata/               # geosite.dat / geoip.dat 解析
 │   ├── logger/                # 日志封装
 │   ├── models/                # GORM 数据模型与默认设置/路由预设
-│   ├── nginx/                 # Nginx HTTP 反代配置生成器（conf.d）
+│   ├── nginx/                 # Nginx stream SNI + 内网 HTTP 配置生成器（stream.d / conf.d）
 │   ├── service/               # 业务逻辑（Token/User/Inbound/Outbound/Routing/Domain/WG/System/Subscription）
 │   ├── system/                # 主机指标采集与 systemd 日志读取
 │   ├── utils/                 # 证书解析、随机值、分享链接解析

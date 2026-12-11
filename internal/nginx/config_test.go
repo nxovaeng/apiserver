@@ -2,8 +2,12 @@ package nginx
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"xray-panel-server/internal/models"
 )
 
 func TestPanelConfigTmpl(t *testing.T) {
@@ -23,44 +27,112 @@ func TestPanelConfigTmpl(t *testing.T) {
 	if strings.Contains(output, "ssl http2") {
 		t.Errorf("expected no deprecated 'ssl http2' in output")
 	}
-	if !strings.Contains(output, "listen 443 ssl;") || !strings.Contains(output, "http2 on;") {
-		t.Errorf("expected modern ssl + http2 directives")
+	// Stream mode: the panel http server is internal only; public 443 is
+	// owned by the stream server.
+	if strings.Contains(output, "listen 443 ssl;") {
+		t.Errorf("expected no public 443 listener in panel config in stream mode")
+	}
+	if !strings.Contains(output, "listen 127.0.0.1:8443 ssl;") || !strings.Contains(output, "http2 on;") {
+		t.Errorf("expected internal 8443 ssl + http2 directives")
 	}
 	if !strings.Contains(output, "proxy_pass http://127.0.0.1:8082;") {
 		t.Errorf("expected proxy_pass in output")
 	}
 }
 
-func TestInboundsConfigTmpl(t *testing.T) {
-	data := inboundsTmplData{
-		Domain:   "node.example.com",
-		HasCert:  true,
-		CertPath: "/etc/ssl/node.crt",
-		KeyPath:  "/etc/ssl/node.key",
-		Inbounds: []inboundLocationData{
-			{
-				Tag:         "vless-grpc",
-				IsGRPC:      true,
-				ServiceName: "mygrpc",
-				Upstream:    "grpc://127.0.0.1:10001",
-			},
-			{
-				Tag:      "vless-ws",
-				IsWS:     true,
-				Path:     "/ws-path",
-				Upstream: "http://127.0.0.1:10002",
-			},
+func TestStreamConfigTmpl(t *testing.T) {
+	data := streamTmplData{
+		Routes: []streamRouteData{
+			{Domain: "node-direct.example.com", Upstream: "127.0.0.1:18443"},
+			{Domain: "node-cdn.example.com", Upstream: "127.0.0.1:18443"},
+			{Domain: "*.node.example.com", Upstream: "127.0.0.1:18443"},
+			{Domain: "panel.example.com", Upstream: "127.0.0.1:8443"},
 		},
 	}
 
 	var buf bytes.Buffer
-	if err := inboundsConfigTmpl.Execute(&buf, data); err != nil {
-		t.Fatalf("failed to execute inboundsConfigTmpl: %v", err)
+	if err := streamConfigTmpl.Execute(&buf, data); err != nil {
+		t.Fatalf("failed to execute streamConfigTmpl: %v", err)
 	}
 
 	output := buf.String()
-	if !strings.Contains(output, "location /mygrpc") || !strings.Contains(output, "location /ws-path") {
-		t.Errorf("expected grpc and ws locations in output")
+	for _, expected := range []string{
+		"map $ssl_preread_server_name $stream_upstream {",
+		"hostnames;",
+		"node-direct.example.com 127.0.0.1:18443;",
+		"*.node.example.com 127.0.0.1:18443;",
+		"panel.example.com 127.0.0.1:8443;",
+		"listen 443;",
+		"ssl_preread on;",
+		"proxy_pass $stream_upstream;",
+		"proxy_timeout 2h;",
+	} {
+		if !strings.Contains(output, expected) {
+			t.Errorf("expected stream config to contain %q, got:\n%s", expected, output)
+		}
+	}
+	// Fail-closed: no default route to an xray inbound.
+	if strings.Contains(output, "default ") {
+		t.Errorf("expected no default entry in stream map, got:\n%s", output)
+	}
+}
+
+func TestGenerateStreamConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	confDir := tmpDir + "/conf.d"
+	streamDir := tmpDir + "/stream.d"
+	gen := NewGenerator(confDir, streamDir)
+
+	inbounds := []models.Inbound{
+		{ID: "in-1", Tag: "vless-xhttp", Enabled: true, Port: 18443, ActualDomain: "node-direct.example.com", Domain: &models.Domain{Domain: "node-direct.example.com"}},
+		{ID: "in-2", Tag: "vless-xhttp-cdn", Enabled: true, Port: 18444, ActualDomain: "node-cdn.example.com", Domain: &models.Domain{Domain: "node-cdn.example.com"}},
+		// Wildcard domain: the generated random subdomain is the SNI.
+		{ID: "in-3", Tag: "vless-wild", Enabled: true, Port: 18445, ActualDomain: "abc123.example.com", Domain: &models.Domain{Domain: "*.example.com", IsWildcard: true}},
+		// No usable TCP port: skipped, not an error.
+		{ID: "in-4", Tag: "vless-uds", Enabled: true, Port: 0, UseUDS: true, ActualDomain: "uds.example.com", Domain: &models.Domain{Domain: "uds.example.com"}},
+		// No domain at all: skipped.
+		{ID: "in-5", Tag: "wg-relay", Enabled: true, Port: 51820},
+		// Disabled: skipped.
+		{ID: "in-6", Tag: "off", Enabled: false, Port: 18446, ActualDomain: "off.example.com", Domain: &models.Domain{Domain: "off.example.com"}},
+	}
+
+	if err := gen.GenerateStreamConfig(inbounds, []string{"panel.example.com"}); err != nil {
+		t.Fatalf("GenerateStreamConfig: %v", err)
+	}
+
+	confBytes, err := os.ReadFile(filepath.Join(streamDir, StreamConfigFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(confBytes)
+	for _, expected := range []string{
+		"node-direct.example.com 127.0.0.1:18443;",
+		"node-cdn.example.com 127.0.0.1:18444;",
+		"abc123.example.com 127.0.0.1:18445;",
+		"panel.example.com 127.0.0.1:8443;",
+	} {
+		if !strings.Contains(out, expected) {
+			t.Errorf("expected stream config to contain %q, got:\n%s", expected, out)
+		}
+	}
+	for _, unexpected := range []string{"uds.example.com", "off.example.com", "51820"} {
+		if strings.Contains(out, unexpected) {
+			t.Errorf("did not expect stream config to contain %q, got:\n%s", unexpected, out)
+		}
+	}
+
+	// One SNI, two upstreams: hard error, not a silent pick.
+	if err := gen.GenerateStreamConfig(inbounds, []string{"node-direct.example.com"}); err == nil {
+		t.Errorf("expected SNI conflict error when an HTTP domain shares a node domain")
+	}
+	// Invalid domain: hard error.
+	if err := gen.GenerateStreamConfig(inbounds, []string{"bad domain; rm -rf /"}); err == nil {
+		t.Errorf("expected invalid domain error")
+	}
+	// No stream dir configured: hard error.
+	badGen := NewGenerator(confDir, "")
+	if err := badGen.GenerateStreamConfig(inbounds, nil); err == nil {
+		t.Errorf("expected error when stream_dir is empty")
 	}
 }
 

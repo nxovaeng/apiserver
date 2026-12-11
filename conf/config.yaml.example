@@ -31,7 +31,7 @@ xray:
 
 nginx:
   config_dir: "/etc/nginx/conf.d"
-  stream_dir: "/etc/nginx/stream.d"      # 预留字段（当前版本仅生成 conf.d HTTP 反代配置）
+  stream_dir: "/etc/nginx/stream.d"      # stream SNI 配置目录（生成 xray-panel-stream.conf）
   reload_cmd: "systemctl reload nginx"
   cert_dir: "/root/.acme.sh"
 
