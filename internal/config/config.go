@@ -10,6 +10,11 @@ import (
 	"xray-panel-server/internal/proton"
 )
 
+// DefaultAPIPort is the loopback port of the xray stats/API inbound.
+// It is the single source for the default; inbound ports must never
+// collide with the configured api_port (see service validation).
+const DefaultAPIPort = 61085
+
 // Config holds all configuration for xray-panel-server.
 type Config struct {
 	Server    ServerConfig    `yaml:"server"`
@@ -149,7 +154,7 @@ func (c *Config) applyDefaults() {
 		c.Xray.AssetsPath = "/usr/local/share/xray"
 	}
 	if c.Xray.APIPort <= 0 {
-		c.Xray.APIPort = 10085
+		c.Xray.APIPort = DefaultAPIPort
 	}
 	if c.Xray.SocketDir == "" {
 		c.Xray.SocketDir = "/dev/shm"
@@ -285,7 +290,7 @@ func Default() *Config {
 			ConfigPath:    "/usr/local/etc/xray/config.json",
 			TestConfigDir: "/opt/xray-panel/xray-test",
 			AssetsPath:    "/usr/local/share/xray",
-			APIPort:       10085,
+			APIPort:       DefaultAPIPort,
 			SocketDir:     "/dev/shm",
 		},
 		Nginx: NginxConfig{

@@ -51,9 +51,13 @@ type Inbound struct {
 	Host        string `json:"host"`
 	Mode        string `json:"mode"`
 
-	ActualDomain  string `json:"actual_domain"`
-	CustomSNI     string `json:"custom_sni"`
-	ConnectDomain string `json:"connect_domain"`
+	ActualDomain string `json:"actual_domain"`
+	CustomSNI    string `json:"custom_sni"`
+
+	// Endpoints are the preferred connect addresses fanned out into
+	// subscriptions (one link per enabled endpoint). Empty means the
+	// single-link fallback: connect to the SNI domain on 443.
+	Endpoints []InboundEndpoint `json:"endpoints,omitempty" gorm:"foreignKey:InboundID"`
 
 	WGSecretKey  string `json:"-"`
 	WGPublicKey  string `json:"wg_public_key"`
@@ -94,4 +98,67 @@ func (i *Inbound) SocketPath(socketDir string) string {
 		socketDir = "/dev/shm"
 	}
 	return fmt.Sprintf("%s/xray-%s.sock", socketDir, i.Tag)
+}
+
+// InboundEndpoint is one preferred connect address for an inbound
+// (multi preferred-domain fan-out). Empty SNI/Host/Path inherit the
+// inbound's actual domain / Host / Path at subscription time; Path is
+// never inherited-overridden for gRPC (serviceName is inbound-level).
+type InboundEndpoint struct {
+	ID        string `json:"id" gorm:"primaryKey"`
+	InboundID string `json:"inbound_id" gorm:"index;not null"`
+	Remark    string `json:"remark"`
+	Address   string `json:"address" gorm:"not null"`
+	Port      int    `json:"port" gorm:"default:443"`
+	SNI       string `json:"sni"`
+	Host      string `json:"host"`
+	Path      string `json:"path"`
+	Enabled   bool   `json:"enabled" gorm:"index"`
+	SortOrder int    `json:"sort_order"`
+}
+
+// TableName pins the table name regardless of GORM pluralisation.
+func (InboundEndpoint) TableName() string { return "inbound_endpoints" }
+
+// BeforeCreate generates the endpoint ID.
+func (e *InboundEndpoint) BeforeCreate(tx *gorm.DB) error {
+	if e.ID == "" {
+		e.ID = uuid.New().String()
+	}
+	if e.Port == 0 {
+		e.Port = 443
+	}
+	return nil
+}
+
+// XHTTP modes this panel supports. Only two tiers are offered:
+// packet-up (CDN-friendly default) and stream-up. "auto"/"" input is
+// normalised to packet-up at the validation layer; anything else
+// (stream-one included) is rejected on save.
+const (
+	XHTTPModePacketUp = "packet-up"
+	XHTTPModeStreamUp = "stream-up"
+)
+
+// NormalizeXHTTPMode maps stored/input mode to a supported tier.
+// ok=false for values outside {"", auto, packet-up, stream-up}.
+func NormalizeXHTTPMode(mode string) (string, bool) {
+	switch mode {
+	case "", "auto", XHTTPModePacketUp:
+		return XHTTPModePacketUp, true
+	case XHTTPModeStreamUp:
+		return XHTTPModeStreamUp, true
+	default:
+		return "", false
+	}
+}
+
+// EffectiveXHTTPMode is NormalizeXHTTPMode for generation paths, where
+// a legacy/invalid stored value must not break config generation:
+// it falls back to packet-up.
+func EffectiveXHTTPMode(mode string) string {
+	if m, ok := NormalizeXHTTPMode(mode); ok {
+		return m
+	}
+	return XHTTPModePacketUp
 }

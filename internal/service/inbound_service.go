@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 
 	"gorm.io/gorm"
@@ -26,7 +27,7 @@ func NewInboundService(db *gorm.DB, cfg *config.Config, nginxGen *nginx.ConfigGe
 }
 
 func (s *InboundService) List(p dto.Pagination) (*dto.InboundListResponse, error) {
-	tx := s.db.Model(&models.Inbound{}).Preload("Domain").Order("created_at DESC")
+	tx := s.db.Model(&models.Inbound{}).Preload("Domain").Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).Order("created_at DESC")
 	total, err := countTotal(tx)
 	if err != nil {
 		return nil, NewInternalError("Failed to fetch inbounds", err)
@@ -47,7 +48,7 @@ func (s *InboundService) List(p dto.Pagination) (*dto.InboundListResponse, error
 
 func (s *InboundService) Get(id string) (*dto.InboundDTO, error) {
 	var inb models.Inbound
-	if err := s.db.Preload("Domain").First(&inb, "id = ?", id).Error; err != nil {
+	if err := s.db.Preload("Domain").Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).First(&inb, "id = ?", id).Error; err != nil {
 		return nil, NewNotFoundError("Inbound not found")
 	}
 	dto := toInboundDTO(inb, s.socketDir())
@@ -77,7 +78,6 @@ func (s *InboundService) Create(req dto.UpsertInboundRequest) (*dto.InboundDTO, 
 		Host:           strings.TrimSpace(req.Host),
 		Mode:           strings.TrimSpace(req.Mode),
 		CustomSNI:      strings.TrimSpace(req.CustomSNI),
-		ConnectDomain:  strings.TrimSpace(req.ConnectDomain),
 		WGSecretKey:    strings.TrimSpace(req.WGSecretKey),
 		WGPublicKey:    strings.TrimSpace(req.WGPublicKey),
 		WGPeerPubKey:   strings.TrimSpace(req.WGPeerPubKey),
@@ -114,7 +114,7 @@ func (s *InboundService) Create(req dto.UpsertInboundRequest) (*dto.InboundDTO, 
 			inb.WGLocalIP = "10.0.0.1/32"
 		}
 		if req.RandomPort || req.Port == 0 {
-			inb.Port = randomPort(51820, 61820)
+			inb.Port = s.randomInboundPort(51820, 61820)
 		} else {
 			if req.Port < 1024 || req.Port > 65535 {
 				return nil, NewValidationError("端口范围必须在 1024 - 65535 之间")
@@ -142,7 +142,7 @@ func (s *InboundService) Create(req dto.UpsertInboundRequest) (*dto.InboundDTO, 
 
 		if !useUDS {
 			if req.RandomPort || req.Port == 0 {
-				inb.Port = randomPort(10000, 60000)
+				inb.Port = s.randomInboundPort(10000, 60000)
 			} else if req.Port < 1024 || req.Port > 65535 {
 				return nil, NewValidationError("端口范围必须在 1024 - 65535 之间")
 			} else {
@@ -172,13 +172,37 @@ func (s *InboundService) Create(req dto.UpsertInboundRequest) (*dto.InboundDTO, 
 			if inb.UseUDS || inb.Port <= 0 || inb.Port < 1024 || inb.Port > 65535 {
 				inb.UseUDS = false
 				if inb.Port <= 0 || inb.Port < 1024 || inb.Port > 65535 {
-					inb.Port = randomPort(10000, 60000)
+					inb.Port = s.randomInboundPort(10000, 60000)
 				}
 			}
 		}
 	}
 
-	if err := s.db.Create(&inb).Error; err != nil {
+	mode, endpoints, err := validateModeAndEndpoints(inb.Protocol, inb.Transport, req.Mode, req.Endpoints)
+	if err != nil {
+		return nil, err
+	}
+	inb.Mode = mode
+	if err := s.validatePortNotAPI(inb.Port, inb.UseUDS); err != nil {
+		return nil, err
+	}
+
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&inb).Error; err != nil {
+			return err
+		}
+		for i := range endpoints {
+			endpoints[i].InboundID = inb.ID
+		}
+		if len(endpoints) > 0 {
+			if err := tx.Create(&endpoints).Error; err != nil {
+				return err
+			}
+		}
+		inb.Endpoints = endpoints
+		return nil
+	})
+	if err != nil {
 		if isUniqueConstraintErr(err) {
 			return nil, NewConflictError("入站标签已存在")
 		}
@@ -187,7 +211,7 @@ func (s *InboundService) Create(req dto.UpsertInboundRequest) (*dto.InboundDTO, 
 
 	if inb.DomainID != "" && s.nginxGen != nil {
 		var loaded models.Inbound
-		if err := s.db.Preload("Domain").First(&loaded, "id = ?", inb.ID).Error; err == nil {
+		if err := s.db.Preload("Domain").Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).First(&loaded, "id = ?", inb.ID).Error; err == nil {
 			inb = loaded
 			s.syncInboundNginx(&loaded)
 		}
@@ -219,7 +243,6 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 	existing.Host = strings.TrimSpace(req.Host)
 	existing.Mode = strings.TrimSpace(req.Mode)
 	existing.Remark = strings.TrimSpace(req.Remark)
-	existing.ConnectDomain = strings.TrimSpace(req.ConnectDomain)
 	existing.CustomSNI = strings.TrimSpace(req.CustomSNI)
 	if listen := strings.TrimSpace(req.Listen); listen != "" {
 		existing.Listen = listen
@@ -308,7 +331,7 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 			if existing.UseUDS || existing.Port <= 0 || existing.Port < 1024 || existing.Port > 65535 {
 				existing.UseUDS = false
 				if existing.Port <= 0 || existing.Port < 1024 || existing.Port > 65535 {
-					existing.Port = randomPort(10000, 60000)
+					existing.Port = s.randomInboundPort(10000, 60000)
 				}
 			}
 		} else {
@@ -317,11 +340,65 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 		}
 	}
 
-	if err := s.db.Save(&existing).Error; err != nil {
+	// Mode/endpoints validation runs against the final protocol x
+	// transport. Endpoints: nil (field omitted) keeps the existing
+	// set; a present array (empty included) replaces it wholesale.
+	// Kept endpoints (field omitted) must still satisfy the final
+	// transport, e.g. switching xhttp -> grpc with a path endpoint.
+	effectiveEndpoints := req.Endpoints
+	if effectiveEndpoints == nil {
+		var kept []models.InboundEndpoint
+		if err := s.db.Where("inbound_id = ?", existing.ID).Find(&kept).Error; err == nil {
+			for _, e := range kept {
+				enabled := e.Enabled
+				effectiveEndpoints = append(effectiveEndpoints, dto.UpsertInboundEndpointRequest{
+					Remark: e.Remark, Address: e.Address, Port: e.Port,
+					SNI: e.SNI, Host: e.Host, Path: e.Path,
+					Enabled: &enabled, SortOrder: e.SortOrder,
+				})
+			}
+		}
+	}
+	mode, endpoints, err := validateModeAndEndpoints(existing.Protocol, existing.Transport, req.Mode, effectiveEndpoints)
+	if err != nil {
+		return nil, err
+	}
+	existing.Mode = mode
+	if err := s.validatePortNotAPI(existing.Port, existing.UseUDS); err != nil {
+		return nil, err
+	}
+
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&existing).Error; err != nil {
+			return err
+		}
+		if req.Endpoints != nil {
+			if err := tx.Where("inbound_id = ?", existing.ID).Delete(&models.InboundEndpoint{}).Error; err != nil {
+				return err
+			}
+			for i := range endpoints {
+				endpoints[i].InboundID = existing.ID
+			}
+			if len(endpoints) > 0 {
+				if err := tx.Create(&endpoints).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		if isUniqueConstraintErr(err) {
 			return nil, NewConflictError("入站标签已存在")
 		}
 		return nil, NewInternalError("更新入站失败", err)
+	}
+	if req.Endpoints != nil {
+		existing.Endpoints = endpoints
+	} else if s.nginxGen == nil || existing.DomainID == "" {
+		// DTO must carry the kept endpoints even when the nginx reload
+		// below does not run.
+		_ = s.db.Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).First(&existing, "id = ?", id).Error
 	}
 
 	if s.nginxGen != nil {
@@ -330,13 +407,13 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 		}
 		if existing.DomainID != "" {
 			var reloaded models.Inbound
-			if err := s.db.Preload("Domain").First(&reloaded, "id = ?", id).Error; err == nil {
+			if err := s.db.Preload("Domain").Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).First(&reloaded, "id = ?", id).Error; err == nil {
 				existing = reloaded
 				s.syncInboundNginx(&reloaded)
 			}
 		}
 	} else if existing.DomainID != "" {
-		_ = s.db.Preload("Domain").First(&existing, "id = ?", id).Error
+		_ = s.db.Preload("Domain").Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).First(&existing, "id = ?", id).Error
 	}
 
 	dto := toInboundDTO(existing, s.socketDir())
@@ -355,7 +432,13 @@ func (s *InboundService) Delete(id string) (*dto.DeleteResponse, error) {
 		}
 	}
 
-	if err := s.db.Delete(&models.Inbound{}, "id = ?", id).Error; err != nil {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("inbound_id = ?", id).Delete(&models.InboundEndpoint{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&models.Inbound{}, "id = ?", id).Error
+	})
+	if err != nil {
 		return nil, NewInternalError("Failed to delete inbound", err)
 	}
 
@@ -370,7 +453,7 @@ func (s *InboundService) Delete(id string) (*dto.DeleteResponse, error) {
 
 func (s *InboundService) Toggle(id string) (*dto.InboundDTO, error) {
 	var inb models.Inbound
-	if err := s.db.Preload("Domain").First(&inb, "id = ?", id).Error; err != nil {
+	if err := s.db.Preload("Domain").Preload("Endpoints", func(db *gorm.DB) *gorm.DB { return db.Order("sort_order ASC") }).First(&inb, "id = ?", id).Error; err != nil {
 		return nil, NewNotFoundError("Inbound not found")
 	}
 	inb.Enabled = !inb.Enabled
@@ -472,6 +555,176 @@ func isValidProxyTransport(t models.Transport) bool {
 	return t == models.TransportXHTTP || t == models.TransportGRPC || t == models.TransportWS
 }
 
+// apiPort is the configured xray API port, or the default when the
+// service was built without config.
+func (s *InboundService) apiPort() int {
+	if s.cfg != nil && s.cfg.Xray.APIPort > 0 {
+		return s.cfg.Xray.APIPort
+	}
+	return config.DefaultAPIPort
+}
+
+// validatePortNotAPI rejects a manually chosen inbound port that
+// collides with the xray API inbound. UDS inbounds do not bind the
+// port, so a placeholder value there is harmless.
+func (s *InboundService) validatePortNotAPI(port int, useUDS bool) error {
+	if !useUDS && port > 0 && port == s.apiPort() {
+		return NewValidationError(fmt.Sprintf("端口 %d 与 Xray API 端口 (api_port) 冲突，请换一个端口", port))
+	}
+	return nil
+}
+
+func (s *InboundService) randomInboundPort(min, max int) int {
+	return randomPortExcluding(min, max, s.apiPort())
+}
+
+// validateModeAndEndpoints enforces the protocol x transport matrix
+// for mode and the endpoint field rules, returning the normalised
+// mode to store ("" for non-xhttp) and the endpoint rows to persist
+// (InboundID unset). Matrix:
+//   - vless/trojan x xhttp: mode packet-up (default; ""/auto fold to
+//     it) or stream-up; anything else rejected.
+//   - vless/trojan x grpc/ws: mode must be empty.
+//   - wireguard (raw placeholder): mode and endpoints must be empty.
+func validateModeAndEndpoints(proto models.Protocol, transport models.Transport, rawMode string, reqEndpoints []dto.UpsertInboundEndpointRequest) (string, []models.InboundEndpoint, error) {
+	mode := strings.TrimSpace(rawMode)
+	if proto == models.ProtocolWireGuard {
+		if mode != "" {
+			return "", nil, NewValidationError("WireGuard 入站不支持 mode")
+		}
+		if len(reqEndpoints) > 0 {
+			return "", nil, NewValidationError("WireGuard 入站不支持优选域名 endpoints（不进订阅）")
+		}
+		return "", nil, nil
+	}
+	storedMode := ""
+	if transport == models.TransportXHTTP {
+		m, ok := models.NormalizeXHTTPMode(mode)
+		if !ok {
+			return "", nil, NewValidationError("xhttp mode 只允许 packet-up 或 stream-up")
+		}
+		storedMode = m
+	} else if mode != "" {
+		return "", nil, NewValidationError(fmt.Sprintf("%s 传输不支持 mode（仅 xhttp 可填）", transport))
+	}
+
+	endpoints := make([]models.InboundEndpoint, 0, len(reqEndpoints))
+	for i, e := range reqEndpoints {
+		ep, err := validateEndpoint(transport, e)
+		if err != nil {
+			return "", nil, NewValidationError(fmt.Sprintf("endpoints[%d]: %s", i, err.Error()))
+		}
+		endpoints = append(endpoints, ep)
+	}
+	return storedMode, endpoints, nil
+}
+
+func validateEndpoint(transport models.Transport, e dto.UpsertInboundEndpointRequest) (models.InboundEndpoint, error) {
+	address := strings.TrimSpace(e.Address)
+	address = strings.TrimPrefix(address, "[")
+	address = strings.TrimSuffix(address, "]")
+	if address == "" {
+		return models.InboundEndpoint{}, fmt.Errorf("address 必填")
+	}
+	if ip := net.ParseIP(address); ip != nil {
+		address = ip.String()
+	} else if isValidDomainName(address, false) {
+		address = strings.ToLower(strings.TrimSuffix(address, "."))
+	} else {
+		return models.InboundEndpoint{}, fmt.Errorf("address 必须是域名或 IP: %q", e.Address)
+	}
+
+	port := e.Port
+	if port == 0 {
+		port = 443
+	}
+	if port < 1 || port > 65535 {
+		return models.InboundEndpoint{}, fmt.Errorf("port 必须在 1 - 65535 之间")
+	}
+
+	sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(e.SNI), "."))
+	if sni != "" && !isValidDomainName(sni, true) {
+		return models.InboundEndpoint{}, fmt.Errorf("sni 必须是域名: %q", e.SNI)
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(e.Host), "."))
+	if host != "" && !isValidDomainName(host, true) {
+		return models.InboundEndpoint{}, fmt.Errorf("host 必须是域名: %q", e.Host)
+	}
+
+	path := strings.TrimSpace(e.Path)
+	if path != "" {
+		if transport == models.TransportGRPC {
+			return models.InboundEndpoint{}, fmt.Errorf("grpc 入站的 endpoint 不能填 path（serviceName 是入站级配置，不能按优选域名覆盖）")
+		}
+		if !strings.HasPrefix(path, "/") {
+			return models.InboundEndpoint{}, fmt.Errorf("path 必须以 / 开头: %q", e.Path)
+		}
+		if strings.ContainsAny(path, " \t\r\n#\\") {
+			return models.InboundEndpoint{}, fmt.Errorf("path 含非法字符: %q", e.Path)
+		}
+	}
+
+	enabled := true
+	if e.Enabled != nil {
+		enabled = *e.Enabled
+	}
+	return models.InboundEndpoint{
+		Remark:    strings.TrimSpace(e.Remark),
+		Address:   address,
+		Port:      port,
+		SNI:       sni,
+		Host:      host,
+		Path:      path,
+		Enabled:   enabled,
+		SortOrder: e.SortOrder,
+	}, nil
+}
+
+// isValidDomainName checks DNS label rules. requireDot demands at
+// least one dot (SNI/Host); addresses may be single-label hostnames.
+func isValidDomainName(s string, requireDot bool) bool {
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	if requireDot && !strings.Contains(s, ".") {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func toEndpointDTOs(eps []models.InboundEndpoint) []dto.InboundEndpointDTO {
+	sorted := make([]models.InboundEndpoint, len(eps))
+	copy(sorted, eps)
+	sort.SliceStable(sorted, func(a, b int) bool { return sorted[a].SortOrder < sorted[b].SortOrder })
+	out := make([]dto.InboundEndpointDTO, len(sorted))
+	for i, e := range sorted {
+		port := e.Port
+		if port == 0 {
+			port = 443
+		}
+		out[i] = dto.InboundEndpointDTO{
+			ID: e.ID, Remark: e.Remark, Address: e.Address, Port: port,
+			SNI: e.SNI, Host: e.Host, Path: e.Path,
+			Enabled: e.Enabled, SortOrder: e.SortOrder,
+		}
+	}
+	return out
+}
+
 func toInboundDTO(i models.Inbound, socketDir string) dto.InboundDTO {
 	var domainSummary *dto.DomainSummaryDTO
 	if i.Domain != nil {
@@ -504,7 +757,7 @@ func toInboundDTO(i models.Inbound, socketDir string) dto.InboundDTO {
 		Mode:           i.Mode,
 		ActualDomain:   i.ActualDomain,
 		CustomSNI:      i.CustomSNI,
-		ConnectDomain:  i.ConnectDomain,
+		Endpoints:      toEndpointDTOs(i.Endpoints),
 		HasWGSecretKey: i.WGSecretKey != "",
 		WGPublicKey:    i.WGPublicKey,
 		WGPeerPubKey:   i.WGPeerPubKey,

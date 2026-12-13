@@ -28,6 +28,15 @@ type StreamSettings struct {
 	GRPCSettings    *GRPCSettings    `json:"grpcSettings,omitempty"`
 	TCPSettings     *TCPSettings     `json:"tcpSettings,omitempty"`
 	WSSettings      *WSSettings      `json:"wsSettings,omitempty"`
+	Sockopt         *SockoptSettings `json:"sockopt,omitempty"`
+}
+
+// SockoptSettings carries the subset of xray sockopt this panel emits.
+type SockoptSettings struct {
+	// TrustedXForwardedFor lists headers xray trusts for the real
+	// client IP behind a CDN (CF-Connecting-IP for Cloudflare).
+	// Honoured on ws/xhttp, and on grpc since xray-core v26.6.22.
+	TrustedXForwardedFor []string `json:"trustedXForwardedFor,omitempty"`
 }
 
 // TLSSettings represents TLS configuration.
@@ -60,10 +69,11 @@ type RealitySettings struct {
 
 // XHTTPSettings represents XHTTP transport settings.
 type XHTTPSettings struct {
-	Path  string            `json:"path,omitempty"`
-	Host  string            `json:"host,omitempty"`
-	Mode  string            `json:"mode,omitempty"`
-	Extra map[string]string `json:"extra,omitempty"`
+	Path string `json:"path,omitempty"`
+	Host string `json:"host,omitempty"`
+	Mode string `json:"mode,omitempty"`
+	// No extra/xmux server-side: XMUX is a client-side preset shipped
+	// only in subscription links / Clash reuse-settings.
 }
 
 // GRPCSettings represents gRPC transport settings.
@@ -164,9 +174,11 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		Security: "none",
 	}
 	if tlsEnabled {
-		alpn := []string{"h2", "http/1.1"}
-		if inbound.Transport == models.TransportGRPC {
-			alpn = []string{"h2"}
+		// ALPN is pinned per transport and matches subscription
+		// links exactly: xhttp/grpc = h2, ws = http/1.1.
+		alpn := []string{"h2"}
+		if inbound.Transport == models.TransportWS {
+			alpn = []string{"http/1.1"}
 		}
 		streamSettings.Security = "tls"
 		streamSettings.TLSSettings = &TLSSettings{
@@ -182,7 +194,7 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		streamSettings.XHTTPSettings = &XHTTPSettings{
 			Path: inbound.Path,
 			Host: inbound.Host,
-			Mode: "auto",
+			Mode: models.EffectiveXHTTPMode(inbound.Mode),
 		}
 	case models.TransportGRPC:
 		streamSettings.Network = "grpc"
@@ -202,6 +214,16 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		}
 	default:
 		return nil, fmt.Errorf("unsupported transport: %s", inbound.Transport)
+	}
+
+	// Real client IP: a CDN-fronted domain (type=cdn) means
+	// Cloudflare terminates the client connection and forwards the
+	// visitor IP in CF-Connecting-IP; trusting it restores the real
+	// source in xray logs/stats. Direct domains add nothing.
+	if inbound.Domain != nil && inbound.Domain.Type == models.DomainTypeCDN {
+		streamSettings.Sockopt = &SockoptSettings{
+			TrustedXForwardedFor: []string{"CF-Connecting-IP"},
+		}
 	}
 
 	config.StreamSettings = streamSettings

@@ -423,7 +423,7 @@ xray:
   config_path: "${XRAY_CONF_DIR}/config.json"
   test_config_dir: "${XRAY_TEST_DIR}"
   assets_path: "${XRAY_ASSETS_DIR}"
-  api_port: 10085
+  api_port: 61085
   socket_dir: "/dev/shm"
 
 nginx:

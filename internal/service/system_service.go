@@ -486,7 +486,7 @@ func (s *SystemService) GenerateXrayConfig() (*xray.Config, []byte, error) {
 		return nil, nil, NewInternalError("Failed to load routing rules for Xray config", err)
 	}
 
-	apiPort := 10085
+	apiPort := config.DefaultAPIPort
 	socketDir := "/dev/shm"
 	if s.cfg != nil {
 		if s.cfg.Xray.APIPort > 0 {

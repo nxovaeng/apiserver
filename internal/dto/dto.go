@@ -259,34 +259,62 @@ type DomainSummaryDTO struct {
 	Enabled    bool   `json:"enabled"`
 }
 
+// InboundEndpointDTO is one preferred connect address of an inbound.
+// Empty sni/host/path inherit the inbound values in subscriptions.
+type InboundEndpointDTO struct {
+	ID        string `json:"id"`
+	Remark    string `json:"remark"`
+	Address   string `json:"address"`
+	Port      int    `json:"port"`
+	SNI       string `json:"sni"`
+	Host      string `json:"host"`
+	Path      string `json:"path"`
+	Enabled   bool   `json:"enabled"`
+	SortOrder int    `json:"sort_order"`
+}
+
+// UpsertInboundEndpointRequest is the write shape of an endpoint.
+// Enabled is a pointer so an omitted value defaults to true.
+// Port 0 defaults to 443.
+type UpsertInboundEndpointRequest struct {
+	Remark    string `json:"remark"`
+	Address   string `json:"address"`
+	Port      int    `json:"port"`
+	SNI       string `json:"sni"`
+	Host      string `json:"host"`
+	Path      string `json:"path"`
+	Enabled   *bool  `json:"enabled"`
+	SortOrder int    `json:"sort_order"`
+}
+
 type InboundDTO struct {
-	ID             string            `json:"id"`
-	Tag            string            `json:"tag"`
-	Protocol       string            `json:"protocol"`
-	Transport      string            `json:"transport"`
-	Port           int               `json:"port"`
-	Listen         string            `json:"listen"`
-	DomainID       string            `json:"domain_id"`
-	Domain         *DomainSummaryDTO `json:"domain"`
-	Path           string            `json:"path"`
-	ServiceName    string            `json:"service_name"`
-	Host           string            `json:"host"`
-	Mode           string            `json:"mode"`
-	ActualDomain   string            `json:"actual_domain"`
-	CustomSNI      string            `json:"custom_sni"`
-	ConnectDomain  string            `json:"connect_domain"`
-	HasWGSecretKey bool              `json:"has_wg_secret_key"`
-	WGPublicKey    string            `json:"wg_public_key"`
-	WGPeerPubKey   string            `json:"wg_peer_pub_key"`
-	WGMTU          int               `json:"wg_mtu"`
-	WGLocalIP      string            `json:"wg_local_ip"`
-	ExcludeFromSub bool              `json:"exclude_from_sub"`
-	Enabled        bool              `json:"enabled"`
-	UseUDS         bool              `json:"use_uds"`
-	SocketPath     string            `json:"socket_path"`
-	Remark         string            `json:"remark"`
-	CreatedAt      time.Time         `json:"created_at"`
-	UpdatedAt      time.Time         `json:"updated_at"`
+	ID             string               `json:"id"`
+	Tag            string               `json:"tag"`
+	Protocol       string               `json:"protocol"`
+	Transport      string               `json:"transport"`
+	Port           int                  `json:"port"`
+	Listen         string               `json:"listen"`
+	DomainID       string               `json:"domain_id"`
+	Domain         *DomainSummaryDTO    `json:"domain"`
+	Path           string               `json:"path"`
+	ServiceName    string               `json:"service_name"`
+	Host           string               `json:"host"`
+	Mode           string               `json:"mode"`
+	ActualDomain   string               `json:"actual_domain"`
+	CustomSNI      string               `json:"custom_sni"`
+	Endpoints      []InboundEndpointDTO `json:"endpoints"`
+	HasWGSecretKey bool                 `json:"has_wg_secret_key"`
+	WGPublicKey    string               `json:"wg_public_key"`
+	WGPeerPubKey   string               `json:"wg_peer_pub_key"`
+	WGMTU          int                  `json:"wg_mtu"`
+	WGLocalIP      string               `json:"wg_local_ip"`
+	ExcludeFromSub bool                 `json:"exclude_from_sub"`
+	Enabled        bool                 `json:"enabled"`
+	UseUDS         bool                 `json:"use_uds"`
+	SocketPath     string               `json:"socket_path"`
+	Remark         string               `json:"remark"`
+	CreatedAt      time.Time            `json:"created_at"`
+	UpdatedAt      time.Time            `json:"updated_at"`
 }
 
 type InboundListResponse struct {
@@ -297,29 +325,32 @@ type InboundListResponse struct {
 }
 
 type UpsertInboundRequest struct {
-	Tag            string `json:"tag"`
-	Protocol       string `json:"protocol"`
-	Transport      string `json:"transport"`
-	Port           int    `json:"port"`
-	Listen         string `json:"listen"`
-	DomainID       string `json:"domain_id"`
-	Path           string `json:"path"`
-	ServiceName    string `json:"service_name"`
-	Host           string `json:"host"`
-	Mode           string `json:"mode"`
-	CustomSNI      string `json:"custom_sni"`
-	ConnectDomain  string `json:"connect_domain"`
-	WGSecretKey    string `json:"wg_secret_key"`
-	WGPublicKey    string `json:"wg_public_key"`
-	WGPeerPubKey   string `json:"wg_peer_pub_key"`
-	WGMTU          int    `json:"wg_mtu"`
-	WGLocalIP      string `json:"wg_local_ip"`
-	ExcludeFromSub bool   `json:"exclude_from_sub"`
-	UseUDS         *bool  `json:"use_uds"`
-	Enabled        *bool  `json:"enabled"`
-	RandomPort     bool   `json:"random_port"`
-	RandomPath     bool   `json:"random_path"`
-	Remark         string `json:"remark"`
+	Tag         string `json:"tag"`
+	Protocol    string `json:"protocol"`
+	Transport   string `json:"transport"`
+	Port        int    `json:"port"`
+	Listen      string `json:"listen"`
+	DomainID    string `json:"domain_id"`
+	Path        string `json:"path"`
+	ServiceName string `json:"service_name"`
+	Host        string `json:"host"`
+	Mode        string `json:"mode"`
+	CustomSNI   string `json:"custom_sni"`
+	// Endpoints replaces the whole endpoint set when present
+	// (including an empty array, which clears it). Omitting the
+	// field on update keeps the existing endpoints.
+	Endpoints      []UpsertInboundEndpointRequest `json:"endpoints"`
+	WGSecretKey    string                         `json:"wg_secret_key"`
+	WGPublicKey    string                         `json:"wg_public_key"`
+	WGPeerPubKey   string                         `json:"wg_peer_pub_key"`
+	WGMTU          int                            `json:"wg_mtu"`
+	WGLocalIP      string                         `json:"wg_local_ip"`
+	ExcludeFromSub bool                           `json:"exclude_from_sub"`
+	UseUDS         *bool                          `json:"use_uds"`
+	Enabled        *bool                          `json:"enabled"`
+	RandomPort     bool                           `json:"random_port"`
+	RandomPath     bool                           `json:"random_path"`
+	Remark         string                         `json:"remark"`
 }
 
 type InboundWGClientConfigResponse struct {

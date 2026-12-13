@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"xray-panel-server/internal/config"
 	"xray-panel-server/internal/models"
 	"xray-panel-server/internal/xray"
 )
@@ -52,7 +53,7 @@ func TestServerModeXrayConfigGeneration(t *testing.T) {
 		SetInbounds(inbounds).
 		SetOutbounds(outbounds).
 		SetRoutingRules(rules).
-		SetAPIPort(10085).
+		SetAPIPort(config.DefaultAPIPort).
 		SetSocketDir("/dev/shm").
 		SetLogLevel("info").
 		SetDirectDomainStrategy("UseIP").
@@ -277,8 +278,8 @@ func TestInboundWithDomainTerminatesTLS(t *testing.T) {
 	if tls == nil || tls.ServerName != "node.example.com" {
 		t.Fatalf("expected TLS serverName node.example.com, got %+v", tls)
 	}
-	if len(tls.ALPN) != 2 || tls.ALPN[0] != "h2" || tls.ALPN[1] != "http/1.1" {
-		t.Errorf("expected ALPN [h2 http/1.1], got %v", tls.ALPN)
+	if len(tls.ALPN) != 1 || tls.ALPN[0] != "h2" {
+		t.Errorf("expected ALPN [h2] for xhttp, got %v", tls.ALPN)
 	}
 	if len(tls.Certificates) != 1 || tls.Certificates[0].CertificateFile != "/etc/ssl/node.crt" || tls.Certificates[0].KeyFile != "/etc/ssl/node.key" {
 		t.Errorf("expected node cert, got %+v", tls.Certificates)

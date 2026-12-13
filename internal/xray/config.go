@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"xray-panel-server/internal/config"
 	"xray-panel-server/internal/models"
 )
 
@@ -84,7 +85,7 @@ type Generator struct {
 // NewGenerator creates a new Server-mode Xray configuration generator.
 func NewGenerator() *Generator {
 	return &Generator{
-		apiPort:              10085,
+		apiPort:              config.DefaultAPIPort,
 		logLevel:             "warning",
 		socketDir:            "/dev/shm",
 		directDomainStrategy: "UseIPv4",

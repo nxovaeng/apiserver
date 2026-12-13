@@ -2831,6 +2831,64 @@ components:
         enabled:
           type: boolean
 
+    InboundEndpointDTO:
+      type: object
+      required: [id, remark, address, port, sni, host, path, enabled, sort_order]
+      properties:
+        id:
+          type: string
+        remark:
+          type: string
+        address:
+          type: string
+          description: Preferred connect address (domain or IP)
+        port:
+          type: integer
+          description: Connect port (default 443)
+        sni:
+          type: string
+          description: Empty inherits the inbound actual domain
+        host:
+          type: string
+          description: Empty inherits the inbound Host
+        path:
+          type: string
+          description: Empty inherits the inbound path; must be empty for grpc inbounds
+        enabled:
+          type: boolean
+        sort_order:
+          type: integer
+
+    UpsertInboundEndpointRequest:
+      type: object
+      required: [address]
+      properties:
+        remark:
+          type: string
+        address:
+          type: string
+          description: Preferred connect address (domain or IP), required
+        port:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          description: 0 defaults to 443
+        sni:
+          type: string
+          description: Domain; empty inherits the inbound actual domain
+        host:
+          type: string
+          description: Domain; empty inherits the inbound Host
+        path:
+          type: string
+          description: Must start with / when set; rejected for grpc inbounds
+        enabled:
+          type: boolean
+          nullable: true
+          description: Omitted defaults to true
+        sort_order:
+          type: integer
+
     InboundDTO:
       type: object
       required:
@@ -2847,7 +2905,7 @@ components:
         - mode
         - actual_domain
         - custom_sni
-        - connect_domain
+        - endpoints
         - has_wg_secret_key
         - wg_public_key
         - wg_peer_pub_key
@@ -2887,12 +2945,15 @@ components:
           type: string
         mode:
           type: string
+          description: xhttp only - packet-up or stream-up; empty for grpc/ws/wireguard
         actual_domain:
           type: string
         custom_sni:
           type: string
-        connect_domain:
-          type: string
+        endpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/InboundEndpointDTO"
         has_wg_secret_key:
           type: boolean
         wg_public_key:
@@ -2976,10 +3037,15 @@ components:
           type: string
         mode:
           type: string
+          enum: ["", auto, packet-up, stream-up]
+          description: xhttp only; empty/auto normalise to packet-up; rejected for grpc/ws/wireguard
         custom_sni:
           type: string
-        connect_domain:
-          type: string
+        endpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpsertInboundEndpointRequest"
+          description: Present (empty array included) replaces the whole endpoint set; omitted on update keeps existing endpoints
         wg_secret_key:
           type: string
         wg_public_key:

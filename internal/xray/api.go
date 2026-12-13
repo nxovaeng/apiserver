@@ -4,6 +4,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+
+	"xray-panel-server/internal/config"
 )
 
 // APIClient interacts with Xray Stats API via `xray api`.
@@ -18,7 +20,7 @@ func NewAPIClientWithBinary(port int, binaryPath string) *APIClient {
 		binaryPath = "/usr/local/bin/xray"
 	}
 	if port <= 0 {
-		port = 10085
+		port = config.DefaultAPIPort
 	}
 	return &APIClient{
 		xrayBinary: binaryPath,

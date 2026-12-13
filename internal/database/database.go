@@ -54,6 +54,7 @@ func Migrate(db *gorm.DB) error {
 		&models.User{},
 		&models.Domain{},
 		&models.Inbound{},
+		&models.InboundEndpoint{},
 		&models.Outbound{},
 		&models.RoutingRule{},
 		&models.NginxConfig{},
