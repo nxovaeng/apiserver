@@ -429,7 +429,7 @@ nginx:
   config_dir: "${NGINX_CONF_DIR}"
   stream_dir: "${NGINX_STREAM_DIR}"
   reload_cmd: "systemctl reload nginx"
-  cert_dir: "/root/.acme.sh"
+  cert_dir: "/root/.acme.sh"            # acme.sh cert-home + 上传证书落盘目录；手填证书路径不受此目录限制
 
 acme:
   auto_install: true   # 找不到 acme.sh 时是否自动下载安装（内置 pin：3.1.6 + SHA-256 校验）

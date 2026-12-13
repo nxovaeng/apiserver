@@ -3684,8 +3684,10 @@ components:
           type: boolean
         cert_path:
           type: string
+          description: 服务器上证书文件的绝对路径，任意目录均可（不受 cert_dir 限制），须与 key_path 配对
         key_path:
           type: string
+          description: 服务器上私钥文件的绝对路径，任意目录均可（不受 cert_dir 限制），须与 cert_path 配对
         enabled:
           type: boolean
           nullable: true
@@ -3698,8 +3700,10 @@ components:
           type: string
         cert_path:
           type: string
+          description: 服务器上证书文件的绝对路径，任意目录均可（不受 cert_dir 限制），须与 key_path 配对
         key_path:
           type: string
+          description: 服务器上私钥文件的绝对路径，任意目录均可（不受 cert_dir 限制），须与 cert_path 配对
 
     UploadCertRequest:
       type: object

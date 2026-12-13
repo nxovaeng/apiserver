@@ -93,7 +93,7 @@ xray-panel-server version
 - `server.listen`: 默认 `"127.0.0.1:8082"`，SSH 隧道模式下保持回环地址即可。
 - `auth.bootstrap_tokens`: 可选静态引导 Token 列表（格式 `xrp_...`）。
 - `auth.fail_limit` / `auth.fail_window_minutes`: IP 认证失败限流阈值与滑窗分钟数。
-- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书目录（手动导入路径围栏），以及 stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`）。
+- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书目录（acme.sh cert-home + 上传证书落盘；手填证书路径不受此目录限制，任意绝对路径均可，保存时校验证书与私钥配对），以及 stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`）。
 
 ## SSH 隧道接入（服务端要求与排查）
 

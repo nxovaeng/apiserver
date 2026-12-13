@@ -1031,3 +1031,98 @@ func TestGenerateXrayConfigCNIPFallback(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// Manual cert paths may live anywhere on disk (e.g. acme.sh --install-cert
+// to /etc/nginx/ssl); cert_dir only anchors acme issuance and PEM uploads.
+// Create/Update/Import accept any absolute path but require a matching pair.
+func TestManualCertPathsOutsideCertDir(t *testing.T) {
+	db, cfg, tmpDir := setupTestEnv(t)
+	if _, err := database.Seed(db, cfg); err != nil {
+		t.Fatal(err)
+	}
+	domSvc := service.NewDomainService(db, cfg)
+
+	manualDir := filepath.Join(tmpDir, "etc-nginx-ssl")
+	if strings.HasPrefix(manualDir, cfg.Nginx.CertDir) {
+		t.Fatalf("manual dir %s must be outside cert_dir %s", manualDir, cfg.Nginx.CertDir)
+	}
+	certPath := filepath.Join(manualDir, "fullchain.pem")
+	keyPath := filepath.Join(manualDir, "privkey.pem")
+	writeSelfSignedCert(t, certPath, keyPath, []string{"manual.example.com"})
+
+	created, err := domSvc.Create(dto.UpsertDomainRequest{
+		Domain: "manual.example.com", Type: "direct", CertPath: certPath, KeyPath: keyPath,
+	})
+	if err != nil || !created.HasCert {
+		t.Fatalf("Create with cert outside cert_dir failed: %+v err=%v", created, err)
+	}
+
+	otherCert := filepath.Join(manualDir, "other-fullchain.pem")
+	otherKey := filepath.Join(manualDir, "other-privkey.pem")
+	writeSelfSignedCert(t, otherCert, otherKey, []string{"manual.example.com"})
+	updated, err := domSvc.Update(created.ID, dto.UpsertDomainRequest{
+		Domain: "manual.example.com", Type: "cdn", CertPath: otherCert, KeyPath: otherKey,
+	})
+	if err != nil || updated.CertPath != otherCert {
+		t.Fatalf("Update with cert outside cert_dir failed: %+v err=%v", updated, err)
+	}
+
+	importCert := filepath.Join(manualDir, "import-fullchain.pem")
+	importKey := filepath.Join(manualDir, "import-privkey.pem")
+	writeSelfSignedCert(t, importCert, importKey, []string{"imported.example.com"})
+	imported, err := domSvc.ImportSingleCertificate(dto.ImportCertRequest{
+		Domain: "imported.example.com", CertPath: importCert, KeyPath: importKey,
+	})
+	if err != nil || !imported.HasCert {
+		t.Fatalf("Import with cert outside cert_dir failed: %+v err=%v", imported, err)
+	}
+
+	reject := func(name string, req dto.UpsertDomainRequest, wantSub string) {
+		t.Helper()
+		if _, err := domSvc.Create(req); err == nil || !strings.Contains(err.Error(), wantSub) {
+			t.Fatalf("%s: expected error containing %q, got %v", name, wantSub, err)
+		}
+	}
+	reject("relative cert path", dto.UpsertDomainRequest{
+		Domain: "rel.example.com", CertPath: "ssl/fullchain.pem", KeyPath: keyPath,
+	}, "绝对路径")
+	reject("relative key path", dto.UpsertDomainRequest{
+		Domain: "rel.example.com", CertPath: certPath, KeyPath: "ssl/privkey.pem",
+	}, "绝对路径")
+	reject("missing cert", dto.UpsertDomainRequest{
+		Domain: "gone.example.com", CertPath: filepath.Join(manualDir, "nope.pem"), KeyPath: keyPath,
+	}, "证书文件不存在")
+	reject("mismatched pair", dto.UpsertDomainRequest{
+		Domain: "mismatch.example.com", CertPath: certPath, KeyPath: otherKey,
+	}, "不配对")
+
+	garbageCert := filepath.Join(manualDir, "garbage.pem")
+	if err := os.WriteFile(garbageCert, []byte("not a pem\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	reject("unparseable cert", dto.UpsertDomainRequest{
+		Domain: "garbage.example.com", CertPath: garbageCert, KeyPath: keyPath,
+	}, "证书解析失败")
+
+	garbageKey := filepath.Join(manualDir, "garbage.key")
+	if err := os.WriteFile(garbageKey, []byte("not a key\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject("unparseable key", dto.UpsertDomainRequest{
+		Domain: "badkey.example.com", CertPath: certPath, KeyPath: garbageKey,
+	}, "私钥解析失败")
+
+	// Uploaded PEM content still lands under cert_dir.
+	certBytes, _ := os.ReadFile(certPath)
+	keyBytes, _ := os.ReadFile(keyPath)
+	uploaded, err := domSvc.UploadCertificate(dto.UploadCertRequest{
+		Domain: "uploaded.example.com", Type: "direct",
+		CertPEM: string(certBytes), KeyPEM: string(keyBytes),
+	})
+	if err != nil {
+		t.Fatalf("UploadCertificate failed: %v", err)
+	}
+	if !strings.HasPrefix(uploaded.CertPath, cfg.Nginx.CertDir+string(os.PathSeparator)) {
+		t.Fatalf("uploaded cert must land under cert_dir %s, got %s", cfg.Nginx.CertDir, uploaded.CertPath)
+	}
+}

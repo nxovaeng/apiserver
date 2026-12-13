@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -117,24 +119,12 @@ func (s *DomainService) Create(req dto.UpsertDomainRequest) (*dto.DomainDTO, err
 
 	certPath := strings.TrimSpace(req.CertPath)
 	keyPath := strings.TrimSpace(req.KeyPath)
-	if dtype == models.DomainTypeDirect || dtype == models.DomainTypeCDN {
-		if err := validateCertificatePaths(certPath, keyPath); err != nil {
-			return nil, err
-		}
-		if err := s.validateCertPathWithinCertDir(certPath); err != nil {
-			return nil, err
-		}
-		if err := s.validateCertPathWithinCertDir(keyPath); err != nil {
-			return nil, err
-		}
+	_, certIsWildcard, err := validateCertificatePaths(certPath, keyPath)
+	if err != nil {
+		return nil, err
 	}
 
-	isWildcard := req.IsWildcard || strings.HasPrefix(domainName, "*.")
-	if !isWildcard && certPath != "" {
-		if _, _, _, isWC, err := utils.ParseCertificateDetails(certPath); err == nil {
-			isWildcard = isWC
-		}
-	}
+	isWildcard := req.IsWildcard || strings.HasPrefix(domainName, "*.") || certIsWildcard
 
 	enabled := true
 	if req.Enabled != nil {
@@ -182,24 +172,12 @@ func (s *DomainService) Update(id string, req dto.UpsertDomainRequest) (*dto.Dom
 
 	certPath := strings.TrimSpace(req.CertPath)
 	keyPath := strings.TrimSpace(req.KeyPath)
-	if dtype == models.DomainTypeDirect || dtype == models.DomainTypeCDN {
-		if err := validateCertificatePaths(certPath, keyPath); err != nil {
-			return nil, err
-		}
-		if err := s.validateCertPathWithinCertDir(certPath); err != nil {
-			return nil, err
-		}
-		if err := s.validateCertPathWithinCertDir(keyPath); err != nil {
-			return nil, err
-		}
+	_, certIsWildcard, err := validateCertificatePaths(certPath, keyPath)
+	if err != nil {
+		return nil, err
 	}
 
-	isWildcard := req.IsWildcard || strings.HasPrefix(domainName, "*.")
-	if !isWildcard && certPath != "" {
-		if _, _, _, isWC, err := utils.ParseCertificateDetails(certPath); err == nil {
-			isWildcard = isWC
-		}
-	}
+	isWildcard := req.IsWildcard || strings.HasPrefix(domainName, "*.") || certIsWildcard
 
 	domain.Domain = domainName
 	domain.Type = dtype
@@ -232,11 +210,12 @@ func (s *DomainService) Delete(id string) (*dto.DeleteResponse, error) {
 	return &dto.DeleteResponse{ID: id, Deleted: true}, nil
 }
 
-// validateCertPathWithinCertDir requires p to be an absolute path inside the
-// configured certificate directory (Nginx.CertDir, default /root/.acme.sh).
-// This stops a token holder from pointing the panel at arbitrary files on
-// disk (the server runs as root) via import-cert. The check runs before the
-// file is read or parsed.
+// validateCertPathWithinCertDir is an internal assertion for paths the panel
+// itself constructs (uploaded PEM files land under Nginx.CertDir). It no
+// longer gates user-supplied certificate paths: manually installed certs may
+// live anywhere on disk (e.g. acme.sh --install-cert to /etc/nginx/ssl), so
+// Create/Update/Import accept any absolute path and validate the pair
+// instead (see validateCertificatePaths).
 func (s *DomainService) validateCertPathWithinCertDir(p string) error {
 	certDir := filepath.Clean(s.certDir())
 	clean := filepath.Clean(strings.TrimSpace(p))
@@ -252,17 +231,11 @@ func (s *DomainService) validateCertPathWithinCertDir(p string) error {
 func (s *DomainService) ImportSingleCertificate(req dto.ImportCertRequest) (*dto.DomainDTO, error) {
 	certPath := strings.TrimSpace(req.CertPath)
 	keyPath := strings.TrimSpace(req.KeyPath)
-	if err := validateCertificatePaths(certPath, keyPath); err != nil {
-		return nil, err
-	}
-	if err := s.validateCertPathWithinCertDir(certPath); err != nil {
-		return nil, err
-	}
-	if err := s.validateCertPathWithinCertDir(keyPath); err != nil {
+	certDomains, isWildcard, err := validateCertificatePaths(certPath, keyPath)
+	if err != nil {
 		return nil, err
 	}
 
-	_, _, certDomains, isWildcard, _ := utils.ParseCertificateDetails(certPath)
 	actualDomain := strings.TrimSpace(req.Domain)
 	for _, d := range certDomains {
 		if strings.HasPrefix(d, "*.") {
@@ -344,8 +317,8 @@ func (s *DomainService) UploadCertificate(req dto.UploadCertRequest) (*dto.Domai
 	certDir := s.certDir()
 	safeFolder := sanitizeCertFolderName(domainName)
 	targetDir := filepath.Clean(filepath.Join(certDir, safeFolder))
-	// Uploaded PEM content is always written under certDir; reuse the same
-	// containment check as import-cert so both entry points share one rule.
+	// Uploaded PEM content is always written under certDir; assert the
+	// panel-constructed target really is contained there.
 	if err := s.validateCertPathWithinCertDir(targetDir); err != nil {
 		return nil, NewValidationError("非法的证书存储路径")
 	}
@@ -1071,17 +1044,65 @@ func isValidDomainType(t models.DomainType) bool {
 	return t == models.DomainTypeDirect || t == models.DomainTypeCDN
 }
 
-func validateCertificatePaths(certPath, keyPath string) error {
+// validateCertificatePaths validates a user-supplied cert/key path pair.
+// Any absolute path is accepted (certs manually installed outside cert_dir,
+// e.g. via acme.sh --install-cert, are fine); the pair must exist, parse,
+// and match. Returns the certificate SANs and wildcard flag on success.
+func validateCertificatePaths(certPath, keyPath string) (sans []string, isWildcard bool, err error) {
 	if certPath == "" || keyPath == "" {
-		return NewValidationError("证书路径和密钥路径不能为空")
+		return nil, false, NewValidationError("证书路径和密钥路径不能为空")
+	}
+	if !filepath.IsAbs(certPath) {
+		return nil, false, NewValidationError("证书路径必须是绝对路径: " + certPath)
+	}
+	if !filepath.IsAbs(keyPath) {
+		return nil, false, NewValidationError("密钥路径必须是绝对路径: " + keyPath)
 	}
 	if !fileExists(certPath) {
-		return NewValidationError("证书文件不存在: " + certPath)
+		return nil, false, NewValidationError("证书文件不存在: " + certPath)
 	}
 	if !fileExists(keyPath) {
-		return NewValidationError("密钥文件不存在: " + keyPath)
+		return nil, false, NewValidationError("密钥文件不存在: " + keyPath)
 	}
-	return nil
+	_, _, sans, isWildcard, parseErr := utils.ParseCertificateDetails(certPath)
+	if parseErr != nil {
+		return nil, false, NewValidationError("证书解析失败: " + certPath + ": " + parseErr.Error())
+	}
+	certPEM, readErr := os.ReadFile(certPath)
+	if readErr != nil {
+		return nil, false, NewValidationError("读取证书文件失败: " + certPath + ": " + readErr.Error())
+	}
+	keyPEM, readErr := os.ReadFile(keyPath)
+	if readErr != nil {
+		return nil, false, NewValidationError("读取密钥文件失败: " + keyPath + ": " + readErr.Error())
+	}
+	if !parseablePrivateKey(keyPEM) {
+		return nil, false, NewValidationError("私钥解析失败: " + keyPath)
+	}
+	if _, pairErr := tls.X509KeyPair(certPEM, keyPEM); pairErr != nil {
+		return nil, false, NewValidationError("证书与私钥不配对: " + pairErr.Error())
+	}
+	return sans, isWildcard, nil
+}
+
+// parseablePrivateKey reports whether pemBytes holds a PKCS#8, EC, or RSA
+// private key, so pair validation can tell a broken key apart from a
+// cert/key mismatch.
+func parseablePrivateKey(pemBytes []byte) bool {
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return false
+	}
+	if _, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		return true
+	}
+	if _, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+		return true
+	}
+	if _, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return true
+	}
+	return false
 }
 
 func fileExists(path string) bool {
