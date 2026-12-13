@@ -873,7 +873,9 @@ func (h *Handler) RestartPanel(c *gin.Context) {
 
 // ApplySubscriptionNginx handles POST /api/v1/subscription/nginx.
 func (h *Handler) ApplySubscriptionNginx(c *gin.Context) {
-	res, err := h.System.ApplySubscriptionNginx()
+	var req dto.ApplyNginxRequest
+	_ = c.ShouldBindJSON(&req) // body optional; empty keeps legacy name matching
+	res, err := h.System.ApplySubscriptionNginx(req.CertDomainID)
 	if err != nil {
 		respondServiceError(c, err)
 		return
@@ -893,7 +895,9 @@ func (h *Handler) DisableSubscriptionNginx(c *gin.Context) {
 
 // ApplyAPINginx handles POST /api/v1/panel/nginx.
 func (h *Handler) ApplyAPINginx(c *gin.Context) {
-	res, err := h.System.ApplyAPINginx()
+	var req dto.ApplyNginxRequest
+	_ = c.ShouldBindJSON(&req) // body optional; empty keeps legacy name matching
+	res, err := h.System.ApplyAPINginx(req.CertDomainID)
 	if err != nil {
 		respondServiceError(c, err)
 		return

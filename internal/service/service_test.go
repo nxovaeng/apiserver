@@ -833,7 +833,7 @@ func TestCertificateUploadACMEIssueAndSubNginxProxy(t *testing.T) {
 	if _, err := sysSvc.UpdateSettings(dto.UpdateSettingsRequest{SubDomain: &subDom, SubPath: &subPrefix}); err != nil {
 		t.Fatal(err)
 	}
-	subResp, err := sysSvc.ApplySubscriptionNginx()
+	subResp, err := sysSvc.ApplySubscriptionNginx("")
 	if err != nil || !subResp.Enabled || subResp.MatchedCertDomain != "*.cf.example.com" {
 		t.Fatalf("ApplySubscriptionNginx failed: %+v err=%v", subResp, err)
 	}
@@ -859,12 +859,12 @@ func TestCertificateUploadACMEIssueAndSubNginxProxy(t *testing.T) {
 	if _, err := sysSvc.UpdateSettings(dto.UpdateSettingsRequest{APIDomain: &apiDom}); err != nil {
 		t.Fatal(err)
 	}
-	apiResp, err := sysSvc.ApplyAPINginx()
+	apiResp, err := sysSvc.ApplyAPINginx("")
 	if err != nil || !apiResp.Enabled || apiResp.DirectURL != "https://sub.cf.example.com" || apiResp.MatchedCertDomain != "*.cf.example.com" {
 		t.Fatalf("ApplyAPINginx failed: %+v err=%v", apiResp, err)
 	}
 	// Enable subscription on the SAME domain: both /api/v1/ and /my-feed/ must coexist in one file
-	if _, err := sysSvc.ApplySubscriptionNginx(); err != nil {
+	if _, err := sysSvc.ApplySubscriptionNginx(""); err != nil {
 		t.Fatalf("ApplySubscriptionNginx on shared domain: %v", err)
 	}
 	mergedRaw, err := os.ReadFile(apiResp.ConfigPath)

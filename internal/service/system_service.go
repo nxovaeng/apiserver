@@ -187,7 +187,10 @@ func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.Sett
 }
 
 // ApplySubscriptionNginx enables and writes Nginx HTTPS reverse proxy config for sub_domain/sub_path.
-func (s *SystemService) ApplySubscriptionNginx() (*dto.SubscriptionNginxResponse, error) {
+// certDomainID, when non-empty, is the certificate record picked in the UI;
+// it is persisted and used verbatim for config generation instead of
+// re-matching by domain name on every sync.
+func (s *SystemService) ApplySubscriptionNginx(certDomainID string) (*dto.SubscriptionNginxResponse, error) {
 	subDomain := models.GetSubDomain(s.db)
 	if subDomain == "" {
 		return nil, NewValidationError("请先填写并保存订阅域名 (sub_domain)")
@@ -200,6 +203,12 @@ func (s *SystemService) ApplySubscriptionNginx() (*dto.SubscriptionNginxResponse
 		return nil, NewInternalError("Nginx generator not configured", nil)
 	}
 
+	prevCertID := models.GetSettingValue(s.db, "sub_cert_domain_id", "")
+	if certDomainID != "" {
+		if err := upsertSettingKV(s.db, "sub_cert_domain_id", certDomainID); err != nil {
+			return nil, err
+		}
+	}
 	if err := upsertSettingKV(s.db, "sub_nginx_enabled", "true"); err != nil {
 		return nil, err
 	}
@@ -207,6 +216,7 @@ func (s *SystemService) ApplySubscriptionNginx() (*dto.SubscriptionNginxResponse
 	info, err := syncManagedNginx(s.db, s.nginxGen, true, "sub")
 	if err != nil {
 		_ = upsertSettingKV(s.db, "sub_nginx_enabled", "false")
+		_ = upsertSettingKV(s.db, "sub_cert_domain_id", prevCertID)
 		return nil, err
 	}
 
@@ -241,7 +251,8 @@ func (s *SystemService) DisableSubscriptionNginx() (*dto.SubscriptionNginxRespon
 }
 
 // ApplyAPINginx enables and writes Nginx HTTPS reverse proxy config for api_domain -> /api/v1/ (HTTPS/CDN ready).
-func (s *SystemService) ApplyAPINginx() (*dto.APINginxResponse, error) {
+// certDomainID semantics match ApplySubscriptionNginx.
+func (s *SystemService) ApplyAPINginx(certDomainID string) (*dto.APINginxResponse, error) {
 	apiDomain := models.GetAPIDomain(s.db)
 	if apiDomain == "" {
 		return nil, NewValidationError("请先填写并保存 API 域名 (api_domain)")
@@ -253,6 +264,12 @@ func (s *SystemService) ApplyAPINginx() (*dto.APINginxResponse, error) {
 		return nil, NewInternalError("Nginx generator not configured", nil)
 	}
 
+	prevCertID := models.GetSettingValue(s.db, "api_cert_domain_id", "")
+	if certDomainID != "" {
+		if err := upsertSettingKV(s.db, "api_cert_domain_id", certDomainID); err != nil {
+			return nil, err
+		}
+	}
 	if err := upsertSettingKV(s.db, "api_nginx_enabled", "true"); err != nil {
 		return nil, err
 	}
@@ -260,6 +277,7 @@ func (s *SystemService) ApplyAPINginx() (*dto.APINginxResponse, error) {
 	info, err := syncManagedNginx(s.db, s.nginxGen, true, "api")
 	if err != nil {
 		_ = upsertSettingKV(s.db, "api_nginx_enabled", "false")
+		_ = upsertSettingKV(s.db, "api_cert_domain_id", prevCertID)
 		return nil, err
 	}
 
@@ -352,7 +370,19 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 		if hasInboundForDomain(inbounds, domain) {
 			return nil, false, NewValidationError(label + " " + domain + " 与节点域名相同：stream SNI 模式下一个域名只能去一个地方，请给" + label + "用单独的域名")
 		}
-		certDom, reason, err := findMatchingDomainCert(db, domain)
+		// A certificate record picked in the UI (persisted on enable) is
+		// authoritative: validate and use exactly that record instead of
+		// re-matching by name, which could pick a different record than
+		// the one the UI showed as matched. No fallback to name matching
+		// when a picked record no longer validates.
+		var certDom *models.Domain
+		var reason string
+		var err error
+		if pickedID := strings.TrimSpace(models.GetSettingValue(db, targetKey+"_cert_domain_id", "")); pickedID != "" {
+			certDom, reason, err = resolveCertDomainByID(db, pickedID, domain)
+		} else {
+			certDom, reason, err = findMatchingDomainCert(db, domain)
+		}
 		if err != nil {
 			return nil, false, err
 		}

@@ -1728,6 +1728,12 @@ paths:
       tags: [Xray & System]
       summary: Generate and enable Nginx HTTPS/CDN reverse proxy config for control-plane /api/v1
       operationId: applyAPINginx
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyNginxRequest"
       responses:
         "200":
           description: API Nginx reverse proxy applied
@@ -1758,6 +1764,12 @@ paths:
       tags: [Xray & System]
       summary: Generate and enable Nginx HTTPS reverse proxy for public subscription endpoint
       operationId: applySubscriptionNginx
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyNginxRequest"
       responses:
         "200":
           description: Subscription Nginx proxy applied
@@ -4721,6 +4733,12 @@ components:
         message:
           type: string
 
+    ApplyNginxRequest:
+      type: object
+      properties:
+        cert_domain_id:
+          type: string
+          description: Certificate record picked in the UI; when set, exactly that record is validated and used instead of re-matching by domain name. Empty keeps legacy name matching.
     SubscriptionNginxEnvelope:
       type: object
       required: [success, data]

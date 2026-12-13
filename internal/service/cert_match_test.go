@@ -8,6 +8,7 @@ import (
 
 	"xray-panel-server/internal/database"
 	"xray-panel-server/internal/models"
+	"xray-panel-server/internal/nginx"
 )
 
 func TestFindMatchingDomainCertReasons(t *testing.T) {
@@ -123,5 +124,121 @@ func TestValidateProxyDomainRejectsWildcard(t *testing.T) {
 	}
 	if err := validateProxyDomain("订阅域名", ""); err != nil {
 		t.Fatalf("empty (clear) should pass: err=%v", err)
+	}
+}
+
+func TestResolveCertDomainByID(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.Init(filepath.Join(tmpDir, "panel.db"))
+	if err != nil {
+		t.Fatalf("database.Init: %v", err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("database.Migrate: %v", err)
+	}
+	certFile := filepath.Join(tmpDir, "fullchain.pem")
+	keyFile := filepath.Join(tmpDir, "key.pem")
+	for _, p := range []string{certFile, keyFile} {
+		if err := os.WriteFile(p, []byte("dummy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wild := models.Domain{Domain: "example.com", Type: models.DomainTypeDirect, IsWildcard: true, CertPath: certFile, KeyPath: keyFile, Enabled: true}
+	if err := db.Create(&wild).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Picked parent-name wildcard record covers the subdomain.
+	dom, reason, err := resolveCertDomainByID(db, wild.ID, "sub.example.com")
+	if err != nil || dom == nil || dom.ID != wild.ID || reason != "" {
+		t.Fatalf("picked wildcard: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+	// Picked record that does not cover the domain: classified error.
+	dom, reason, err = resolveCertDomainByID(db, wild.ID, "sub.other.com")
+	if err != nil || dom != nil || !strings.Contains(reason, "不覆盖域名") {
+		t.Fatalf("not-cover case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+	// Unknown ID.
+	dom, reason, err = resolveCertDomainByID(db, "no-such-id", "sub.example.com")
+	if err != nil || dom != nil || !strings.Contains(reason, "不存在") {
+		t.Fatalf("unknown id case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+	// Key file missing: frontend only sees a non-empty key_path, backend
+	// must name the missing key file.
+	broken := models.Domain{Domain: "api.example.com", Type: models.DomainTypeDirect, CertPath: certFile, KeyPath: filepath.Join(tmpDir, "gone-key.pem"), Enabled: true}
+	if err := db.Create(&broken).Error; err != nil {
+		t.Fatal(err)
+	}
+	dom, reason, err = resolveCertDomainByID(db, broken.ID, "api.example.com")
+	if err != nil || dom != nil || !strings.Contains(reason, "私钥文件不存在") {
+		t.Fatalf("missing key case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+	// Disabled picked record.
+	if err := db.Model(&models.Domain{}).Where("id = ?", wild.ID).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	dom, reason, err = resolveCertDomainByID(db, wild.ID, "sub.example.com")
+	if err != nil || dom != nil || !strings.Contains(reason, "已禁用") {
+		t.Fatalf("disabled picked case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+}
+
+// Enabling with a picked cert_domain_id uses exactly that record even when
+// name matching would pick a different (exact-name) record, and persists
+// the pick so later syncs keep using it. Empty ID keeps legacy matching.
+func TestApplySubscriptionNginxWithPickedCertID(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.Init(filepath.Join(tmpDir, "panel.db"))
+	if err != nil {
+		t.Fatalf("database.Init: %v", err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("database.Migrate: %v", err)
+	}
+	certFile := filepath.Join(tmpDir, "fullchain.pem")
+	keyFile := filepath.Join(tmpDir, "key.pem")
+	for _, p := range []string{certFile, keyFile} {
+		if err := os.WriteFile(p, []byte("dummy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exact := models.Domain{Domain: "sub.example.com", Type: models.DomainTypeDirect, CertPath: certFile, KeyPath: keyFile, Enabled: true}
+	wild := models.Domain{Domain: "example.com", Type: models.DomainTypeCDN, IsWildcard: true, CertPath: certFile, KeyPath: keyFile, Enabled: true}
+	for _, d := range []*models.Domain{&exact, &wild} {
+		if err := db.Create(d).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := upsertSettingKV(db, "sub_domain", "sub.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	gen := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"))
+	gen.SetDB(db)
+	gen.SetReloadCmd("true")
+	gen.SetTestCmd("true")
+	gen.SetPanelListen("127.0.0.1:8082")
+	svc := NewSystemService(db, nil, gen)
+
+	resp, err := svc.ApplySubscriptionNginx(wild.ID)
+	if err != nil || !resp.Enabled || resp.MatchedCertDomain != "example.com" {
+		t.Fatalf("apply with picked id: resp=%+v err=%v", resp, err)
+	}
+	if got := models.GetSettingValue(db, "sub_cert_domain_id", ""); got != wild.ID {
+		t.Fatalf("picked id not persisted: %q", got)
+	}
+	// Picked record that does not cover the domain fails and rolls back.
+	other := models.Domain{Domain: "other.com", Type: models.DomainTypeDirect, CertPath: certFile, KeyPath: keyFile, Enabled: true}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ApplySubscriptionNginx(other.ID); err == nil || !strings.Contains(err.Error(), "不覆盖域名") {
+		t.Fatalf("apply with non-covering id: err=%v", err)
+	}
+	if got := models.GetSettingValue(db, "sub_cert_domain_id", ""); got != wild.ID {
+		t.Fatalf("picked id not rolled back: %q", got)
+	}
+	// Legacy no-ID path still works (uses persisted pick).
+	resp, err = svc.ApplySubscriptionNginx("")
+	if err != nil || resp.MatchedCertDomain != "example.com" {
+		t.Fatalf("apply without id: resp=%+v err=%v", resp, err)
 	}
 }

@@ -1075,6 +1075,56 @@ func findMatchingDomainCert(db *gorm.DB, host string) (*models.Domain, string, e
 	return nil, "「域名证书」中没有" + names + "的记录，请先在「域名证书」申请/上传证书或手填证书路径", nil
 }
 
+// domainRecordCoversHost reports whether one Domain record covers host:
+// exact name, or one-level wildcard in either stored form ("*.parent" or
+// "parent" with IsWildcard). A host containing * is a template, never covered.
+func domainRecordCoversHost(d *models.Domain, host string) bool {
+	target := strings.ToLower(strings.TrimSpace(host))
+	if target == "" || strings.Contains(target, "*") {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(d.Domain))
+	if name == target {
+		return true
+	}
+	parts := strings.SplitN(target, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	parent := parts[1]
+	return name == "*."+parent || (d.IsWildcard && name == parent)
+}
+
+// resolveCertDomainByID loads the certificate record the user picked and
+// validates it for host: exists, direct/cdn type, enabled, covers host,
+// cert+key files present. Returns the record, or nil plus a reason.
+func resolveCertDomainByID(db *gorm.DB, id, host string) (*models.Domain, string, error) {
+	var d models.Domain
+	if err := db.Where("id = ?", id).First(&d).Error; err != nil {
+		return nil, "所选证书记录不存在（可能已被删除），请重新从下拉选择", nil
+	}
+	if d.Type != models.DomainTypeDirect && d.Type != models.DomainTypeCDN {
+		return nil, "所选证书记录 " + d.Domain + " 类型不是 direct/cdn，不能用于反代", nil
+	}
+	if !domainRecordCoversHost(&d, host) {
+		return nil, "所选证书记录 " + d.Domain + " 不覆盖域名 " + host + "，请重新从下拉选择覆盖该域名的证书", nil
+	}
+	if !d.Enabled {
+		return nil, "所选证书记录 " + d.Domain + " 已禁用，请先在「域名证书」启用它", nil
+	}
+	var missing []string
+	if !fileExists(d.CertPath) {
+		missing = append(missing, "证书文件不存在: "+pathOrUnset(d.CertPath))
+	}
+	if !fileExists(d.KeyPath) {
+		missing = append(missing, "私钥文件不存在: "+pathOrUnset(d.KeyPath))
+	}
+	if len(missing) > 0 {
+		return nil, "所选证书记录 " + d.Domain + "，" + strings.Join(missing, "；") + "，请检查路径是否正确，或重新申请/上传证书", nil
+	}
+	return &d, "", nil
+}
+
 func pathOrUnset(path string) string {
 	if strings.TrimSpace(path) == "" {
 		return "(未填写路径)"

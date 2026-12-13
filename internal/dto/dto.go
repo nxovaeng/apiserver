@@ -817,6 +817,15 @@ type UpdateSpeedtestRequest struct {
 	SubPath *string `json:"sub_path"`
 }
 
+// ApplyNginxRequest optionally carries the certificate record the user
+// picked in the UI dropdown. When set, the backend validates and uses
+// exactly that record instead of re-matching by domain name, so the
+// record shown as matched in the UI is the one written into the config.
+// Empty keeps the legacy match-by-domain behaviour.
+type ApplyNginxRequest struct {
+	CertDomainID string `json:"cert_domain_id"`
+}
+
 type SubscriptionNginxResponse struct {
 	Enabled           bool   `json:"enabled"`
 	Domain            string `json:"domain"`
