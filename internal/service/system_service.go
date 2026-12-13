@@ -75,6 +75,16 @@ func (s *SystemService) GetSettings() (*dto.SettingsDTO, error) {
 	}, nil
 }
 
+// validateProxyDomain rejects wildcard templates as concrete proxy domains:
+// *.example.com is a certificate name, not a host nginx can terminate TLS
+// for. Empty is allowed (clears the setting); Apply* checks emptiness.
+func validateProxyDomain(label, domain string) error {
+	if strings.Contains(domain, "*") {
+		return NewValidationError(label + "不能含 *：" + domain + " 是通配符证书名，请把 * 换成具体子域名前缀（如 sub." + strings.TrimPrefix(domain, "*.") + "）")
+	}
+	return nil
+}
+
 func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.SettingsDTO, error) {
 	updates := make(map[string]string)
 
@@ -83,6 +93,9 @@ func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.Sett
 	}
 	if req.SubDomain != nil {
 		updates["sub_domain"] = cleanHost(*req.SubDomain)
+		if err := validateProxyDomain("订阅域名", updates["sub_domain"]); err != nil {
+			return nil, err
+		}
 	}
 	if req.SubPath != nil {
 		normalized := models.NormalizeSubPath(*req.SubPath)
@@ -96,6 +109,9 @@ func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.Sett
 	}
 	if req.APIDomain != nil {
 		updates["api_domain"] = cleanHost(*req.APIDomain)
+		if err := validateProxyDomain("API 域名", updates["api_domain"]); err != nil {
+			return nil, err
+		}
 	}
 	if req.APINginxEnabled != nil {
 		updates["api_nginx_enabled"] = strconv.FormatBool(*req.APINginxEnabled)
@@ -176,6 +192,9 @@ func (s *SystemService) ApplySubscriptionNginx() (*dto.SubscriptionNginxResponse
 	if subDomain == "" {
 		return nil, NewValidationError("请先填写并保存订阅域名 (sub_domain)")
 	}
+	if err := validateProxyDomain("订阅域名", subDomain); err != nil {
+		return nil, err
+	}
 	subPath := models.GetSubPath(s.db)
 	if s.nginxGen == nil {
 		return nil, NewInternalError("Nginx generator not configured", nil)
@@ -226,6 +245,9 @@ func (s *SystemService) ApplyAPINginx() (*dto.APINginxResponse, error) {
 	apiDomain := models.GetAPIDomain(s.db)
 	if apiDomain == "" {
 		return nil, NewValidationError("请先填写并保存 API 域名 (api_domain)")
+	}
+	if err := validateProxyDomain("API 域名", apiDomain); err != nil {
+		return nil, err
 	}
 	if s.nginxGen == nil {
 		return nil, NewInternalError("Nginx generator not configured", nil)

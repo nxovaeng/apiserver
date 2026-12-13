@@ -113,3 +113,15 @@ func TestFindMatchingDomainCertReasons(t *testing.T) {
 		t.Fatalf("disabled parent-name wildcard case: dom=%+v reason=%q err=%v", dom, reason, err)
 	}
 }
+
+func TestValidateProxyDomainRejectsWildcard(t *testing.T) {
+	if err := validateProxyDomain("订阅域名", "*.example.com"); err == nil || !strings.Contains(err.Error(), "不能含 *") {
+		t.Fatalf("wildcard sub domain: err=%v", err)
+	}
+	if err := validateProxyDomain("API 域名", "api.example.com"); err != nil {
+		t.Fatalf("concrete api domain: err=%v", err)
+	}
+	if err := validateProxyDomain("订阅域名", ""); err != nil {
+		t.Fatalf("empty (clear) should pass: err=%v", err)
+	}
+}
