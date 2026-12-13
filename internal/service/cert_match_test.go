@@ -38,7 +38,7 @@ func TestFindMatchingDomainCertReasons(t *testing.T) {
 
 	// 1. No record at all.
 	dom, reason, err := findMatchingDomainCert(db, "sub.example.com")
-	if err != nil || dom != nil || !strings.Contains(reason, "没有 sub.example.com 或 *.example.com 的记录") {
+	if err != nil || dom != nil || !strings.Contains(reason, "没有sub.example.com、*.example.com 或 example.com（通配符证书）的记录") {
 		t.Fatalf("no-record case: dom=%+v reason=%q err=%v", dom, reason, err)
 	}
 
@@ -75,5 +75,41 @@ func TestFindMatchingDomainCertReasons(t *testing.T) {
 	dom, reason, err = findMatchingDomainCert(db, "api.example.org")
 	if err != nil || dom == nil || dom.Domain != "*.example.org" || reason != "" {
 		t.Fatalf("wildcard match: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+
+	// 6. Wildcard cert stored under the parent name (user typed the base
+	// domain, SAN set IsWildcard) covers a one-level subdomain. This is the
+	// record shape visible in the inbound dropdown that previously reported
+	// "no certificate" for the subscription/API proxy.
+	add(models.Domain{Domain: "example.com", Type: models.DomainTypeDirect, IsWildcard: true, CertPath: certFile, KeyPath: keyFile, Enabled: true})
+	dom, reason, err = findMatchingDomainCert(db, "other.example.com")
+	if err != nil || dom == nil || dom.Domain != "example.com" || reason != "" {
+		t.Fatalf("parent-name wildcard match: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+
+	// 7. A one-level wildcard does not cover a deeper subdomain, in either
+	// stored form.
+	dom, reason, err = findMatchingDomainCert(db, "a.b.example.com")
+	if err != nil || dom != nil || !strings.Contains(reason, "没有a.b.example.com、*.b.example.com 或 b.example.com（通配符证书）的记录") {
+		t.Fatalf("multi-level case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+	dom, reason, err = findMatchingDomainCert(db, "a.api.example.org")
+	if err != nil || dom != nil || !strings.Contains(reason, "没有a.api.example.org") {
+		t.Fatalf("multi-level *.parent case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+
+	// 8. A non-wildcard parent record does not cover its subdomains.
+	add(models.Domain{Domain: "plain.example.net", Type: models.DomainTypeDirect, IsWildcard: false, CertPath: certFile, KeyPath: keyFile, Enabled: true})
+	dom, reason, err = findMatchingDomainCert(db, "sub.plain.example.net")
+	if err != nil || dom != nil || !strings.Contains(reason, "没有sub.plain.example.net") {
+		t.Fatalf("non-wildcard parent case: dom=%+v reason=%q err=%v", dom, reason, err)
+	}
+
+	// 9. Disabled parent-name wildcard record reports the disabled reason,
+	// naming that record.
+	add(models.Domain{Domain: "disabled.example.io", Type: models.DomainTypeCDN, IsWildcard: true, CertPath: certFile, KeyPath: keyFile, Enabled: false})
+	dom, reason, err = findMatchingDomainCert(db, "sub.disabled.example.io")
+	if err != nil || dom != nil || !strings.Contains(reason, "disabled.example.io") || !strings.Contains(reason, "已禁用") {
+		t.Fatalf("disabled parent-name wildcard case: dom=%+v reason=%q err=%v", dom, reason, err)
 	}
 }

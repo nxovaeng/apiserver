@@ -992,11 +992,14 @@ func envWithHome(baseEnv []string, homeVal string, extraEnv []string) []string {
 }
 
 // findMatchingDomainCert locates an enabled direct/cdn Domain with existing cert+key files matching host
-// (exact match first, then *.parent wildcard match). When no usable record
-// exists it returns a nil Domain plus a human-readable reason distinguishing
-// "no record at all", "record disabled", and "record enabled but cert/key
-// file missing", so callers can tell the user what to fix instead of a
-// generic "no certificate" error.
+// (exact match first, then one-level wildcard match). A wildcard record may
+// be stored either as "*.parent" or as "parent" with IsWildcard=true (the
+// latter happens when a user adds the base domain with a wildcard cert: the
+// SAN sets IsWildcard but the typed name is kept), so both forms cover a
+// one-level subdomain. When no usable record exists it returns a nil Domain
+// plus a human-readable reason distinguishing "no record at all", "record
+// disabled", and "record enabled but cert/key file missing", so callers can
+// tell the user what to fix instead of a generic "no certificate" error.
 func findMatchingDomainCert(db *gorm.DB, host string) (*models.Domain, string, error) {
 	target := strings.ToLower(strings.TrimSpace(host))
 	if target == "" {
@@ -1009,19 +1012,31 @@ func findMatchingDomainCert(db *gorm.DB, host string) (*models.Domain, string, e
 		return nil, "", NewInternalError("查询域名证书失败", err)
 	}
 
+	parent := ""
 	wildcardName := ""
 	if parts := strings.SplitN(target, ".", 2); len(parts) == 2 {
-		wildcardName = "*." + parts[1]
+		parent = parts[1]
+		wildcardName = "*." + parent
 	}
 
-	// Candidates in priority order: exact name first, then wildcard.
+	// Candidates in priority order: exact name first, then "*.parent"
+	// records, then "parent" records flagged IsWildcard. Only the immediate
+	// parent is considered, so a one-level wildcard never covers a deeper
+	// subdomain (a.b.example.com is not covered by *.example.com).
 	var candidates []*models.Domain
-	for _, name := range []string{target, wildcardName} {
-		if name == "" {
-			continue
+	for i := range domains {
+		if strings.EqualFold(domains[i].Domain, target) {
+			candidates = append(candidates, &domains[i])
+		}
+	}
+	if parent != "" {
+		for i := range domains {
+			if strings.EqualFold(domains[i].Domain, wildcardName) {
+				candidates = append(candidates, &domains[i])
+			}
 		}
 		for i := range domains {
-			if strings.EqualFold(domains[i].Domain, name) {
+			if domains[i].IsWildcard && strings.EqualFold(domains[i].Domain, parent) {
 				candidates = append(candidates, &domains[i])
 			}
 		}
@@ -1055,9 +1070,9 @@ func findMatchingDomainCert(db *gorm.DB, host string) (*models.Domain, string, e
 	}
 	names := target
 	if wildcardName != "" {
-		names += " 或 " + wildcardName
+		names += "、" + wildcardName + " 或 " + parent + "（通配符证书）"
 	}
-	return nil, "「域名证书」中没有 " + names + " 的记录，请先在「域名证书」申请/上传证书或手填证书路径", nil
+	return nil, "「域名证书」中没有" + names + "的记录，请先在「域名证书」申请/上传证书或手填证书路径", nil
 }
 
 func pathOrUnset(path string) string {
