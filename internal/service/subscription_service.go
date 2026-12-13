@@ -160,8 +160,9 @@ var xmuxPreset = map[string]interface{}{
 	"hMaxReusableSecs": "1800-3000",
 }
 
-// resolvedEndpoint is one concrete connect target after fan-out:
-// address/port/sni/host/path fully resolved against inbound defaults.
+// resolvedEndpoint is one concrete connect target after fan-out.
+// address/port/mode come from the endpoint; sni/host/path are always
+// derived from the inbound (see expandEndpoints).
 type resolvedEndpoint struct {
 	address string
 	port    int
@@ -192,11 +193,27 @@ func inboundSNIDomain(inbound models.Inbound) (string, bool) {
 	return "", false
 }
 
+// derivedHost is the Host header clients present, by transport:
+// xhttp omits it (xray defaults Host to the TLS serverName, i.e. the
+// SNI domain); ws must send it explicitly and it equals the SNI
+// domain; grpc carries no Host. It is never configurable per
+// endpoint: behind CDN + nginx stream SNI routing, a Host that
+// differs from the SNI misroutes the origin fetch.
+func derivedHost(transport models.Transport, sniDomain string) string {
+	if transport == models.TransportWS {
+		return sniDomain
+	}
+	return ""
+}
+
 // expandEndpoints fans an inbound out to its connect targets. With
-// enabled endpoints there is one target per endpoint (empty
-// sni/host/path inherit the inbound's actual domain / Host / Path;
-// gRPC serviceName is inbound-level and never overridden). Without
-// any, it falls back to the single target address=SNI domain:443.
+// enabled endpoints there is one target per endpoint, varying only
+// address/port/mode: sni is always the inbound's actual domain (the
+// nginx stream routing key and certificate SAN), path is always the
+// inbound path (the xray match key; gRPC serviceName is likewise
+// inbound-level), and host follows derivedHost. Without any
+// endpoint, it falls back to the single target address=SNI
+// domain:443 with the same derivation.
 func expandEndpoints(inbound models.Inbound) []resolvedEndpoint {
 	sniDomain, ok := inboundSNIDomain(inbound)
 	if !ok {
@@ -214,7 +231,7 @@ func expandEndpoints(inbound models.Inbound) []resolvedEndpoint {
 			address: sniDomain,
 			port:    443,
 			sni:     sniDomain,
-			host:    inbound.Host,
+			host:    derivedHost(inbound.Transport, sniDomain),
 			path:    inbound.Path,
 			mode:    models.XHTTPModePacketUp,
 		}}
@@ -228,22 +245,13 @@ func expandEndpoints(inbound models.Inbound) []resolvedEndpoint {
 		r := resolvedEndpoint{
 			address: e.Address,
 			port:    e.Port,
-			sni:     e.SNI,
-			host:    e.Host,
-			path:    e.Path,
+			sni:     sniDomain,
+			host:    derivedHost(inbound.Transport, sniDomain),
+			path:    inbound.Path,
 			mode:    models.EffectiveXHTTPMode(e.Mode),
 		}
 		if r.port == 0 {
 			r.port = 443
-		}
-		if r.sni == "" {
-			r.sni = sniDomain
-		}
-		if r.host == "" {
-			r.host = inbound.Host
-		}
-		if r.path == "" {
-			r.path = inbound.Path
 		}
 		if remark := strings.TrimSpace(e.Remark); remark != "" {
 			r.suffix = remark

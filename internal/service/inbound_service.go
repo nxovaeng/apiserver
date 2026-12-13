@@ -282,7 +282,7 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 	// transport. Endpoints: nil (field omitted) keeps the existing
 	// set; a present array (empty included) replaces it wholesale.
 	// Kept endpoints (field omitted) must still satisfy the final
-	// transport, e.g. switching xhttp -> grpc with a path endpoint.
+	// transport, e.g. switching xhttp -> ws with a mode endpoint.
 	effectiveEndpoints := req.Endpoints
 	if effectiveEndpoints == nil {
 		var kept []models.InboundEndpoint
@@ -291,7 +291,7 @@ func (s *InboundService) Update(id string, req dto.UpsertInboundRequest) (*dto.I
 				enabled := e.Enabled
 				effectiveEndpoints = append(effectiveEndpoints, dto.UpsertInboundEndpointRequest{
 					Remark: e.Remark, Address: e.Address, Port: e.Port,
-					SNI: e.SNI, Host: e.Host, Path: e.Path, Mode: e.Mode,
+					Mode:    e.Mode,
 					Enabled: &enabled, SortOrder: e.SortOrder,
 				})
 			}
@@ -647,32 +647,6 @@ func validateEndpoint(transport models.Transport, e dto.UpsertInboundEndpointReq
 		return models.InboundEndpoint{}, fmt.Errorf("port 必须在 1 - 65535 之间")
 	}
 
-	sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(e.SNI), "."))
-	if sni != "" && !isValidDomainName(sni, true) {
-		return models.InboundEndpoint{}, fmt.Errorf("sni 必须是域名: %q", e.SNI)
-	}
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(e.Host), "."))
-	if host != "" && !isValidDomainName(host, true) {
-		return models.InboundEndpoint{}, fmt.Errorf("host 必须是域名: %q", e.Host)
-	}
-
-	path := strings.TrimSpace(e.Path)
-	if path != "" {
-		if transport == models.TransportGRPC {
-			return models.InboundEndpoint{}, fmt.Errorf("grpc 入站的 endpoint 不能填 path（serviceName 是入站级配置，不能按优选域名覆盖）")
-		}
-		if strings.ContainsAny(path, " \t\r\n#\\") {
-			return models.InboundEndpoint{}, fmt.Errorf("path 含非法字符: %q", e.Path)
-		}
-		if transport == models.TransportXHTTP {
-			// Fixed /x/ prefix; "/x" and "/x/" count as unset and
-			// inherit the inbound path like an empty override.
-			path = models.NormalizeXHTTPPath(path)
-		} else if !strings.HasPrefix(path, "/") {
-			return models.InboundEndpoint{}, fmt.Errorf("path 必须以 / 开头: %q", e.Path)
-		}
-	}
-
 	// Mode is the client-side XHTTP mode for this connect target.
 	// Only xhttp endpoints may carry it; empty normalises to
 	// packet-up. The server inbound always accepts all three
@@ -698,9 +672,6 @@ func validateEndpoint(transport models.Transport, e dto.UpsertInboundEndpointReq
 		Remark:    strings.TrimSpace(e.Remark),
 		Address:   address,
 		Port:      port,
-		SNI:       sni,
-		Host:      host,
-		Path:      path,
 		Mode:      mode,
 		Enabled:   enabled,
 		SortOrder: e.SortOrder,
@@ -708,7 +679,7 @@ func validateEndpoint(transport models.Transport, e dto.UpsertInboundEndpointReq
 }
 
 // isValidDomainName checks DNS label rules. requireDot demands at
-// least one dot (SNI/Host); addresses may be single-label hostnames.
+// least one dot; addresses may be single-label hostnames.
 func isValidDomainName(s string, requireDot bool) bool {
 	s = strings.TrimSuffix(s, ".")
 	if s == "" || len(s) > 253 {
@@ -745,7 +716,7 @@ func toEndpointDTOs(eps []models.InboundEndpoint) []dto.InboundEndpointDTO {
 		}
 		out[i] = dto.InboundEndpointDTO{
 			ID: e.ID, Remark: e.Remark, Address: e.Address, Port: port,
-			SNI: e.SNI, Host: e.Host, Path: e.Path, Mode: e.Mode,
+			Mode:    e.Mode,
 			Enabled: e.Enabled, SortOrder: e.SortOrder,
 		}
 	}

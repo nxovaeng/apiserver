@@ -260,15 +260,14 @@ type DomainSummaryDTO struct {
 }
 
 // InboundEndpointDTO is one preferred connect address of an inbound.
-// Empty sni/host/path inherit the inbound values in subscriptions.
+// SNI/Host/Path are not per-endpoint fields: subscriptions always
+// derive them from the inbound (SNI domain, transport Host rule,
+// inbound path).
 type InboundEndpointDTO struct {
 	ID        string `json:"id"`
 	Remark    string `json:"remark"`
 	Address   string `json:"address"`
 	Port      int    `json:"port"`
-	SNI       string `json:"sni"`
-	Host      string `json:"host"`
-	Path      string `json:"path"`
 	Mode      string `json:"mode"`
 	Enabled   bool   `json:"enabled"`
 	SortOrder int    `json:"sort_order"`
@@ -281,9 +280,6 @@ type UpsertInboundEndpointRequest struct {
 	Remark    string `json:"remark"`
 	Address   string `json:"address"`
 	Port      int    `json:"port"`
-	SNI       string `json:"sni"`
-	Host      string `json:"host"`
-	Path      string `json:"path"`
 	Mode      string `json:"mode"`
 	Enabled   *bool  `json:"enabled"`
 	SortOrder int    `json:"sort_order"`

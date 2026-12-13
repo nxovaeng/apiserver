@@ -119,7 +119,7 @@ xray-panel-server version
 2. **与现有站点共用 443**：`stream` 占了 443，任何 `http` server 都不能再 `listen 443`，只能走内网 `8443` 再由 stream 转发。
    - **节点域名与订阅 / API / 测速域名必须不同**：一个 SNI 只能去一个地方，同名会在 Apply 时报错。订阅与 API 可以共用一个域名（都去 `8443`，在同一个文件里合并）。
    - **同域名且已有手写配置文件**：出于安全考虑，本程序不会覆盖首行没有 `# Managed by Xray Panel` 标记的既有配置文件；此时请勿在入站中绑定该域名，改为在入站设置 **自定义 SNI**。
-3. **多优选域名与传输档位**：入站可挂多个 `endpoints`（优选地址/端口/SNI/Host/Path，空字段继承入站值，gRPC 的 endpoint 不能填 Path），订阅（base64/plain/json/clash）按启用 endpoint 一条一条展开，无 endpoint 时回落 SNI 域名:443 单链接。xhttp `mode` 由客户端按 endpoint 选择（`packet-up` 默认 / `stream-up` / `stream-one`，空=packet-up；非 xhttp 的 endpoint 带 mode 会被拒绝），服务端入站恒 `mode: auto` 三种全接受，同一入站可 CDN 条目 packet-up 与直连条目 stream-up/one 并存；xhttp 链接带固定 XMUX 预设（`extra.xmux` / Clash `reuse-settings`，maxConnections=3、hMaxRequestTimes=600-900、hMaxReusableSecs=1800-3000），服务端配置不带 xmux。Xray API 端口默认 `61085`（`xray.api_port`），入站随机/手动端口都会避开它。
+3. **多优选域名与传输档位**：入站可挂多个 `endpoints`（只变优选地址/端口/mode；SNI 恒为入站实际域名、Path 恒为入站 path、Host 按传输派生——xhttp 留空取 SNI、ws 等于 SNI 域名，均不可按 endpoint 修改），订阅（base64/plain/json/clash）按启用 endpoint 一条一条展开，无 endpoint 时回落 SNI 域名:443 单链接。xhttp `mode` 由客户端按 endpoint 选择（`packet-up` 默认 / `stream-up` / `stream-one`，空=packet-up；非 xhttp 的 endpoint 带 mode 会被拒绝），服务端入站恒 `mode: auto` 三种全接受，同一入站可 CDN 条目 packet-up 与直连条目 stream-up/one 并存；xhttp 链接带固定 XMUX 预设（`extra.xmux` / Clash `reuse-settings`，maxConnections=3、hMaxRequestTimes=600-900、hMaxReusableSecs=1800-3000），服务端配置不带 xmux。Xray API 端口默认 `61085`（`xray.api_port`），入站随机/手动端口都会避开它。
 4. **从旧 HTTP 反代版升级**：下一次 Apply 会自动删掉节点域名旧的 `conf.d/<域名>.conf`（http 443），并把有域名的入站改成 Xray TLS 终结 + TCP 回环端口。升级前确认：有域名的入站都有证书（无证书的域名入站 Apply 会报错），且 `nginx.conf` 已加 `stream` include。升级后验证：`openssl s_client -connect <IP>:443 -servername <节点域名>` 应返回该域名的证书，空闲 2 分钟不断连。
 
 ## 目录结构

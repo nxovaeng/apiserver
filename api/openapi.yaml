@@ -2828,7 +2828,7 @@ components:
 
     InboundEndpointDTO:
       type: object
-      required: [id, remark, address, port, sni, host, path, mode, enabled, sort_order]
+      required: [id, remark, address, port, mode, enabled, sort_order]
       properties:
         id:
           type: string
@@ -2840,15 +2840,6 @@ components:
         port:
           type: integer
           description: Connect port (default 443)
-        sni:
-          type: string
-          description: Empty inherits the inbound actual domain
-        host:
-          type: string
-          description: Empty inherits the inbound Host
-        path:
-          type: string
-          description: Empty inherits the inbound path; must be empty for grpc inbounds; xhttp overrides are normalised under the fixed /x/ prefix
         mode:
           type: string
           enum: [packet-up, stream-up, stream-one]
@@ -2872,15 +2863,6 @@ components:
           minimum: 0
           maximum: 65535
           description: 0 defaults to 443
-        sni:
-          type: string
-          description: Domain; empty inherits the inbound actual domain
-        host:
-          type: string
-          description: Domain; empty inherits the inbound Host
-        path:
-          type: string
-          description: Must start with / when set (ws); xhttp values are normalised under the fixed /x/ prefix (abc and /abc become /x/abc, /x alone inherits); rejected for grpc inbounds
         mode:
           type: string
           enum: ["", packet-up, stream-up, stream-one]

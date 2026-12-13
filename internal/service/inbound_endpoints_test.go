@@ -32,8 +32,7 @@ func TestEndpointFanOutSubscription(t *testing.T) {
 		Path: "/xh", Remark: "edge",
 		Endpoints: []dto.UpsertInboundEndpointRequest{
 			{Remark: "HK", Address: "pref1.example.com", Mode: "stream-one", SortOrder: 2},
-			{Address: "203.0.113.10", Port: 8443, SNI: "alt.example.com",
-				Host: "h2.example.com", Path: "/alt", Mode: "stream-up", SortOrder: 1},
+			{Address: "203.0.113.10", Port: 8443, Mode: "stream-up", SortOrder: 1},
 			{Remark: "CDN", Address: "cdn.example.com", SortOrder: 3},
 			{Remark: "OFF", Address: "off.example.com", Enabled: boolPtr(false), SortOrder: 4},
 		},
@@ -65,7 +64,9 @@ func TestEndpointFanOutSubscription(t *testing.T) {
 	if len(links) != 3 {
 		t.Fatalf("expected 3 fanned-out links (disabled excluded), got %d:\n%s", len(links), plain.TextBody)
 	}
-	// sort_order 1 first: full override endpoint, numeric suffix.
+	// sort_order 1 first: IP endpoint, numeric suffix. Endpoints vary
+	// only address/port/mode; sni/path are always derived from the
+	// inbound and xhttp carries no host (defaults to the SNI).
 	u0, err := url.Parse(links[0])
 	if err != nil {
 		t.Fatal(err)
@@ -75,12 +76,15 @@ func TestEndpointFanOutSubscription(t *testing.T) {
 	}
 	q0 := u0.Query()
 	for k, want := range map[string]string{
-		"sni": "alt.example.com", "host": "h2.example.com", "path": "/x/alt",
+		"sni": "node.example.com", "path": "/x/xh",
 		"mode": "stream-up", "alpn": "h2", "type": "xhttp",
 	} {
 		if q0.Get(k) != want {
 			t.Errorf("link0 %s = %q, want %q", k, q0.Get(k), want)
 		}
+	}
+	if _, hasHost := q0["host"]; hasHost {
+		t.Errorf("link0 must not carry host (xhttp defaults to SNI), got %q", q0.Get("host"))
 	}
 	if u0.Fragment != "edge-1" {
 		t.Errorf("link0 remark = %q, want edge-1", u0.Fragment)
@@ -102,15 +106,15 @@ func TestEndpointFanOutSubscription(t *testing.T) {
 		t.Errorf("extra = %+v", extra)
 	}
 
-	// Second endpoint inherits sni/host/path, remark suffix from remark,
-	// and carries its own stream-one mode.
+	// Second endpoint: same derived sni/path, no host, remark suffix
+	// from remark, and its own stream-one mode.
 	u1, _ := url.Parse(links[1])
 	if u1.Host != "pref1.example.com:443" || u1.Fragment != "edge-HK" {
 		t.Errorf("link1 host/fragment = %s %q", u1.Host, u1.Fragment)
 	}
 	q1 := u1.Query()
-	if q1.Get("sni") != "node.example.com" || q1.Get("host") != "host.example.com" || q1.Get("path") != "/x/xh" {
-		t.Errorf("link1 inherited params = %v", q1)
+	if q1.Get("sni") != "node.example.com" || q1.Get("host") != "" || q1.Get("path") != "/x/xh" {
+		t.Errorf("link1 derived params = %v", q1)
 	}
 	if q1.Get("mode") != "stream-one" {
 		t.Errorf("link1 mode = %q, want stream-one", q1.Get("mode"))
@@ -137,6 +141,7 @@ func TestEndpointFanOutSubscription(t *testing.T) {
 	for _, want := range []string{
 		`server: "203.0.113.10"`, "port: 8443", `server: "pref1.example.com"`,
 		"mode: stream-up", "mode: stream-one", "mode: packet-up",
+		`servername: "node.example.com"`, `path: "/x/xh"`,
 		"reuse-settings:", `max-connections: "3"`,
 		`h-max-request-times: "600-900"`, `h-max-reusable-secs: "1800-3000"`,
 		"alpn:\n      - h2\n",
@@ -144,6 +149,9 @@ func TestEndpointFanOutSubscription(t *testing.T) {
 		if !strings.Contains(clash.TextBody, want) {
 			t.Errorf("clash missing %q:\n%s", want, clash.TextBody)
 		}
+	}
+	if strings.Contains(clash.TextBody, "      host:") {
+		t.Errorf("clash xhttp must not carry host (defaults to SNI):\n%s", clash.TextBody)
 	}
 	if strings.Contains(clash.TextBody, "http/1.1") || strings.Contains(clash.TextBody, "off.example.com") {
 		t.Errorf("clash must not contain http/1.1 or disabled endpoint:\n%s", clash.TextBody)
@@ -184,6 +192,11 @@ func TestSubscriptionFallbackAndTransportALPN(t *testing.T) {
 	if !strings.Contains(plain.TextBody, "alpn=http%2F1.1") {
 		t.Errorf("ws link alpn must be http/1.1:\n%s", plain.TextBody)
 	}
+	if !strings.Contains(plain.TextBody, "host=ws.example.com") ||
+		!strings.Contains(plain.TextBody, "path=%2Fws") ||
+		!strings.Contains(plain.TextBody, "sni=ws.example.com") {
+		t.Errorf("ws link must derive host/path/sni from inbound:\n%s", plain.TextBody)
+	}
 	if !strings.Contains(plain.TextBody, "@pref.example.com:443") ||
 		!strings.Contains(plain.TextBody, "serviceName=svc-name") ||
 		!strings.Contains(plain.TextBody, "alpn=h2") {
@@ -193,6 +206,7 @@ func TestSubscriptionFallbackAndTransportALPN(t *testing.T) {
 	clash, _ := subSvc.Generate("bob-sub", "clash")
 	for _, want := range []string{
 		"alpn:\n      - http/1.1\n", "ws-opts:", `path: "/ws"`,
+		`Host: "ws.example.com"`,
 		"grpc-opts:", `grpc-service-name: "svc-name"`, "alpn:\n      - h2\n",
 	} {
 		if !strings.Contains(clash.TextBody, want) {
@@ -232,31 +246,17 @@ func TestInboundModeMatrixAndEndpointValidation(t *testing.T) {
 			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Mode: "packet-up"}}}},
 		{"grpc endpoint with mode", dto.UpsertInboundRequest{Tag: "r3", Protocol: "vless", Transport: "grpc",
 			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Mode: "stream-up"}}}},
-		{"grpc endpoint path", dto.UpsertInboundRequest{Tag: "r4", Protocol: "vless", Transport: "grpc",
-			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Path: "/x"}}}},
 		{"endpoint empty address", dto.UpsertInboundRequest{Tag: "r5", Protocol: "vless", Transport: "xhttp",
 			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: ""}}}},
 		{"endpoint bad address", dto.UpsertInboundRequest{Tag: "r6", Protocol: "vless", Transport: "xhttp",
 			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "not a host!"}}}},
 		{"endpoint bad port", dto.UpsertInboundRequest{Tag: "r7", Protocol: "vless", Transport: "xhttp",
 			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Port: 70000}}}},
-		{"endpoint bad sni", dto.UpsertInboundRequest{Tag: "r8", Protocol: "vless", Transport: "xhttp",
-			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", SNI: "nodot"}}}},
-		{"endpoint bad host", dto.UpsertInboundRequest{Tag: "r9", Protocol: "vless", Transport: "ws",
-			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Host: "-bad-.example.com"}}}},
-		{"endpoint path no slash", dto.UpsertInboundRequest{Tag: "r10", Protocol: "vless", Transport: "ws",
-			Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Path: "x"}}}},
 	}
 	for _, tc := range rejects {
 		if _, err := inbSvc.Create(tc.req); err == nil {
 			t.Errorf("%s: expected rejection, got success", tc.name)
 		}
-	}
-	// grpc endpoint path error must say why.
-	_, err := inbSvc.Create(dto.UpsertInboundRequest{Tag: "rgrpc", Protocol: "vless", Transport: "grpc",
-		Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "pref.example.com", Path: "/x"}}})
-	if err == nil || !strings.Contains(err.Error(), "serviceName") {
-		t.Errorf("grpc endpoint path error = %v, want serviceName explanation", err)
 	}
 }
 
@@ -427,13 +427,13 @@ func TestXHTTPPathPrefixNormalization(t *testing.T) {
 	inbSvc := service.NewInboundService(db, cfg, nil)
 
 	// Inbound path normalised on create and update; unset generates
-	// /x/<8 hex>; endpoint override normalised, "/x" inherits.
+	// /x/<8 hex>. (Endpoints carry no path of their own.)
 	created, err := inbSvc.Create(dto.UpsertInboundRequest{
 		Tag: "pfx", Protocol: "vless", Transport: "xhttp",
 		CustomSNI: "n.example.com", Path: "abc",
 		Endpoints: []dto.UpsertInboundEndpointRequest{
-			{Address: "a.example.com", Path: "alt"},
-			{Address: "b.example.com", Path: "/x"},
+			{Address: "a.example.com"},
+			{Address: "b.example.com"},
 		},
 	})
 	if err != nil {
@@ -441,10 +441,6 @@ func TestXHTTPPathPrefixNormalization(t *testing.T) {
 	}
 	if created.Path != "/x/abc" {
 		t.Errorf("inbound path = %q, want /x/abc", created.Path)
-	}
-	if created.Endpoints[0].Path != "/x/alt" || created.Endpoints[1].Path != "" {
-		t.Errorf("endpoint paths = %q / %q, want /x/alt and inherit-empty",
-			created.Endpoints[0].Path, created.Endpoints[1].Path)
 	}
 	updated, err := inbSvc.Update(created.ID, dto.UpsertInboundRequest{
 		Tag: "pfx", Protocol: "vless", Transport: "xhttp",
@@ -467,12 +463,12 @@ func TestXHTTPPathPrefixNormalization(t *testing.T) {
 	ws, err := inbSvc.Create(dto.UpsertInboundRequest{
 		Tag: "pfx-ws", Protocol: "vless", Transport: "ws",
 		CustomSNI: "n.example.com", Path: "/ws-path",
-		Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "a.example.com", Path: "/ws-alt"}},
+		Endpoints: []dto.UpsertInboundEndpointRequest{{Address: "a.example.com"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ws.Path != "/ws-path" || ws.Endpoints[0].Path != "/ws-alt" {
-		t.Errorf("ws paths changed: %q / %q", ws.Path, ws.Endpoints[0].Path)
+	if ws.Path != "/ws-path" {
+		t.Errorf("ws path changed: %q", ws.Path)
 	}
 }

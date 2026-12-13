@@ -90,18 +90,17 @@ func (i *Inbound) IsVLESS() bool     { return i.Protocol == ProtocolVLESS }
 func (i *Inbound) IsWireGuard() bool { return i.Protocol == ProtocolWireGuard }
 
 // InboundEndpoint is one preferred connect address for an inbound
-// (multi preferred-domain fan-out). Empty SNI/Host/Path inherit the
-// inbound's actual domain / Host / Path at subscription time; Path is
-// never inherited-overridden for gRPC (serviceName is inbound-level).
+// (multi preferred-domain fan-out). Only the connect surface varies
+// per endpoint (address/port/mode): SNI is the nginx stream routing
+// key and certificate SAN, path is the xray inbound match key, and
+// Host derives from the SNI, so all three are always derived from
+// the inbound at subscription time, never overridden per endpoint.
 type InboundEndpoint struct {
 	ID        string `json:"id" gorm:"primaryKey"`
 	InboundID string `json:"inbound_id" gorm:"index;not null"`
 	Remark    string `json:"remark"`
 	Address   string `json:"address" gorm:"not null"`
 	Port      int    `json:"port" gorm:"default:443"`
-	SNI       string `json:"sni"`
-	Host      string `json:"host"`
-	Path      string `json:"path"`
 	// Mode is the client-side XHTTP mode for this connect target
 	// (packet-up/stream-up/stream-one; empty = packet-up). Only
 	// meaningful on xhttp inbounds; the server inbound itself always
@@ -126,15 +125,14 @@ func (e *InboundEndpoint) BeforeCreate(tx *gorm.DB) error {
 }
 
 // XHTTPPathPrefix is the fixed path prefix for every xhttp inbound
-// and endpoint path override, so CDN cache rules can bypass the whole
+// path, so CDN cache rules can bypass the whole
 // xhttp subtree with one prefix match (e.g. Cloudflare Cache Rules:
 // URI Path starts with /x/ -> Bypass cache).
 const XHTTPPathPrefix = "/x/"
 
 // NormalizeXHTTPPath forces p under XHTTPPathPrefix: "abc" and "/abc"
 // become "/x/abc", "/x/abc" is kept as-is. It returns "" for unset
-// values ("", "/x", "/x/") so callers can substitute a random segment
-// (inbound path) or inherit (endpoint override).
+// values ("", "/x", "/x/") so callers can substitute a random segment.
 func NormalizeXHTTPPath(p string) string {
 	p = strings.TrimSpace(p)
 	p = strings.TrimLeft(p, "/")
