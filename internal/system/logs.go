@@ -144,9 +144,14 @@ func readLastLines(path string, count int) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// ClearResult 分项报告一次日志清理实际做了什么。journald 没有按 unit
-// 删除的官方方式，JournalCleared 为真时清的是全部 systemd journal
-// （--rotate + --vacuum-time=1s 全局清理），不是只有该服务。
+// journalVacuumTime 是 journal 清理保留窗口：只清 7 天以前的，
+// 最近 7 天保留。journald 没有按 unit 删除的官方方式，vacuum 作用于
+// 全部服务，故取 7 天窗口而非全清，避免误删其他服务近期日志。
+const journalVacuumTime = "7d"
+
+// ClearResult 分项报告一次日志清理实际做了什么。JournalCleared 为真时
+// 已对全部 systemd journal 做 --rotate + --vacuum-time=7d（清 7 天以前、
+// 保留最近 7 天），不是只有该服务。
 type ClearResult struct {
 	Service        string
 	TruncatedFiles []string
@@ -154,20 +159,22 @@ type ClearResult struct {
 	Warnings       []string
 }
 
-// journalClearFn 执行 journal 全局清理，变量形式便于测试注入跳过。
+// journalClearFn 执行 journal 清理（全部服务、只清 7 天以前），
+// 变量形式便于测试注入跳过。
 var journalClearFn = func() error {
 	if out, err := exec.Command("journalctl", "--rotate").CombinedOutput(); err != nil {
 		return fmt.Errorf("journalctl --rotate: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("journalctl", "--vacuum-time=1s").CombinedOutput(); err != nil {
-		return fmt.Errorf("journalctl --vacuum-time=1s: %v: %s", err, strings.TrimSpace(string(out)))
+	vacuumArg := "--vacuum-time=" + journalVacuumTime
+	if out, err := exec.Command("journalctl", vacuumArg).CombinedOutput(); err != nil {
+		return fmt.Errorf("journalctl %s: %v: %s", vacuumArg, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 // ClearServiceLogs 清理某服务的日志：候选文件日志存在则 truncate 到 0
 // （保留 inode/属主/权限，写入中的进程 fd 不受影响）；Linux 上再做
-// journal 全局清理，失败只记 warning 不整体报错。非 Linux 只清文件。
+// journal 清理（全部服务、只清 7 天以前），失败只记 warning 不整体报错。非 Linux 只清文件。
 // WireGuard 的 dmesg 是内核环形缓冲，不清，响应 warning 注明。
 func ClearServiceLogs(service string) (ClearResult, error) {
 	res := ClearResult{Service: service, TruncatedFiles: []string{}, Warnings: []string{}}
@@ -194,7 +201,7 @@ func ClearServiceLogs(service string) (ClearResult, error) {
 	}
 	if runtime.GOOS == "linux" {
 		if err := journalClearFn(); err != nil {
-			res.Warnings = append(res.Warnings, "journal 全局清理失败: "+err.Error())
+			res.Warnings = append(res.Warnings, "journal 清理（7 天以前）失败: "+err.Error())
 		} else {
 			res.JournalCleared = true
 		}

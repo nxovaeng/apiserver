@@ -68,6 +68,12 @@ func TestClearServiceLogsTruncates(t *testing.T) {
 	}
 }
 
+func TestJournalVacuumKeepsSevenDays(t *testing.T) {
+	if journalVacuumTime != "7d" {
+		t.Errorf("journalVacuumTime = %q, want 7d (only clear older than 7 days)", journalVacuumTime)
+	}
+}
+
 func TestClearServiceLogsInvalidService(t *testing.T) {
 	withClearStubs(t, map[string][]string{}, nil)
 	if _, err := ClearServiceLogs("bogus"); err == nil {

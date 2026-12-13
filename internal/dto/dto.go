@@ -893,7 +893,8 @@ type ClearLogsRequest struct {
 }
 
 // ClearLogsResponse 分项报告清理结果：文件 truncate 列表、journal 是否
-// 已全局清理（journald 无按 unit 删除，清的是全部 journal）、warnings。
+// 已清理（journald 无按 unit 删除，对全部服务只清 7 天以前、保留最近
+// 7 天）、warnings。
 type ClearLogsResponse struct {
 	Service        string   `json:"service"`
 	TruncatedFiles []string `json:"truncated_files"`

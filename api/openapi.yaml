@@ -1903,12 +1903,13 @@ paths:
   /api/v1/logs/clear:
     post:
       tags: [Xray & System]
-      summary: Clear service logs (truncate files + global journal vacuum)
+      summary: Clear service logs (truncate files + journal vacuum older than 7d)
       description: |
-        Truncates the service's candidate log files to 0 and runs a global
-        systemd journal cleanup (`journalctl --rotate` + `--vacuum-time=1s`).
+        Truncates the service's candidate log files to 0 and runs a systemd
+        journal cleanup (`journalctl --rotate` + `--vacuum-time=7d`).
         journald cannot delete a single unit's entries, so the journal part
-        clears ALL services' journal history. Audit records are not touched.
+        applies to ALL services but only removes entries older than 7 days,
+        keeping the most recent 7 days. Audit records are not touched.
       operationId: clearLogs
       requestBody:
         required: true
@@ -4945,7 +4946,7 @@ components:
           items: { type: string }
         journal_cleared:
           type: boolean
-          description: True when the global journal vacuum ran (all units, not just this service)
+          description: True when the journal vacuum ran (all units, entries older than 7 days only)
         warnings:
           type: array
           items: { type: string }
