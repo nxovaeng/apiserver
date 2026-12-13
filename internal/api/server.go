@@ -48,7 +48,7 @@ func NewServer(cfg *config.Config, db *gorm.DB, version string) *Server {
 		version = "0.1.0"
 	}
 
-	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 	nginxGen.SetDB(db)
 	nginxGen.SetPanelListen(cfg.Server.Listen)
 	if cfg.Nginx.ReloadCmd != "" {
@@ -229,6 +229,9 @@ func (s *Server) setupRoutes() {
 		apiV1.DELETE("/subscription/nginx", s.v1Handler.DisableSubscriptionNginx)
 		apiV1.POST("/panel/nginx", s.v1Handler.ApplyAPINginx)
 		apiV1.DELETE("/panel/nginx", s.v1Handler.DisableAPINginx)
+		apiV1.GET("/nginx/stream-include", s.v1Handler.GetNginxStreamInclude)
+		apiV1.GET("/nginx/stream-include/preview", s.v1Handler.PreviewNginxStreamInclude)
+		apiV1.POST("/nginx/stream-include/apply", s.v1Handler.ApplyNginxStreamInclude)
 		apiV1.GET("/tunnels/cf/status", s.v1Handler.GetCFTunnelStatus)
 		apiV1.POST("/tunnels/cf/install", s.v1Handler.InstallCFTunnel)
 		apiV1.POST("/tunnels/cf/setup", s.v1Handler.SetupCFTunnel)

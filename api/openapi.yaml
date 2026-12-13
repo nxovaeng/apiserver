@@ -1795,6 +1795,51 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/nginx/stream-include:
+    get:
+      tags: [Xray & System]
+      summary: Detect whether the main nginx.conf includes the managed stream config
+      operationId: getNginxStreamInclude
+      responses:
+        "200":
+          description: Stream include status (ready, missing, conflict, or unknown)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NginxStreamIncludeStatusEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/nginx/stream-include/preview:
+    get:
+      tags: [Xray & System]
+      summary: Preview the managed stream include fix without writing any file
+      operationId: previewNginxStreamInclude
+      responses:
+        "200":
+          description: Preview diff, snippet, and insert position
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NginxStreamIncludePreviewEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/nginx/stream-include/apply:
+    post:
+      tags: [Xray & System]
+      summary: Apply the managed stream include block to the main nginx.conf (backup, nginx -t, atomic rename, reload)
+      operationId: applyNginxStreamInclude
+      responses:
+        "200":
+          description: Apply outcome; applied=false covers already-ready, conflict or unknown refusal, and nginx -t rollback
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NginxStreamIncludeApplyEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/tunnels/cf/status:
     get:
       tags: [Xray & System]
@@ -4799,6 +4844,117 @@ components:
           enum: [true]
         data:
           $ref: "#/components/schemas/APINginxResponse"
+
+    NginxStreamIncludeStatusResponse:
+      type: object
+      required: [status, main_config, stream_dir, managed, conflicts, warnings, message]
+      properties:
+        status:
+          type: string
+          enum: [ready, missing, conflict, unknown]
+          description: ready = equivalent stream include present; missing = no include and no conflict; conflict = a 443 listener would collide; unknown = main config unreadable, unparsable, or stream_dir unset.
+        main_config:
+          type: string
+          description: Main nginx.conf path checked (nginx.main_config, default /etc/nginx/nginx.conf).
+        stream_dir:
+          type: string
+        managed:
+          type: boolean
+          description: True when a panel marker block or marked include line is present (false for a manual equivalent include).
+        conflicts:
+          type: array
+          items:
+            type: string
+          description: 443 conflicts with locations, e.g. an http server or non-managed stream server listening on 443. Empty when none.
+        warnings:
+          type: array
+          items:
+            type: string
+          description: Non-blocking notes, e.g. included files that were not scanned for listen 443.
+        message:
+          type: string
+    NginxStreamIncludeStatusEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/NginxStreamIncludeStatusResponse"
+
+    NginxStreamIncludePreviewResponse:
+      type: object
+      required: [status, main_config, diff, snippet, insert_position, conflicts, warnings, message]
+      properties:
+        status:
+          type: string
+          enum: [ready, missing, conflict, unknown]
+        main_config:
+          type: string
+        diff:
+          type: string
+          description: Unified-diff-like rendering of the insertion. Empty when ready, conflicted, or unknown. Preview never writes a file.
+        snippet:
+          type: string
+          description: Exact text apply would insert (managed stream block at EOF, or marked include line inside an existing stream block). Empty when nothing would be inserted.
+        insert_position:
+          type: string
+          description: Human-readable insert location, or why nothing would be inserted (already ready, conflict refusal, unknown).
+        conflicts:
+          type: array
+          items:
+            type: string
+        warnings:
+          type: array
+          items:
+            type: string
+        message:
+          type: string
+    NginxStreamIncludePreviewEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/NginxStreamIncludePreviewResponse"
+
+    NginxStreamIncludeApplyResponse:
+      type: object
+      required: [status, applied, main_config, backup_path, reloaded, warnings, message]
+      properties:
+        status:
+          type: string
+          enum: [ready, missing, conflict, unknown]
+          description: Status after the attempt (ready after a successful or already-ready apply; missing after an nginx -t rollback).
+        applied:
+          type: boolean
+          description: True only when the main config was actually rewritten. False for already-ready (idempotent), conflict or unknown refusal, and validation rollback.
+        main_config:
+          type: string
+        backup_path:
+          type: string
+          description: Timestamped backup taken before writing (main_config.bak.<timestamp>); empty when no backup was taken.
+        reloaded:
+          type: boolean
+          description: True when nginx was reloaded after the write. Applied with reloaded=false means the validated file is in place but reload failed and must be done manually.
+        warnings:
+          type: array
+          items:
+            type: string
+        message:
+          type: string
+    NginxStreamIncludeApplyEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/NginxStreamIncludeApplyResponse"
 
     CFTunnelStatus:
       type: object

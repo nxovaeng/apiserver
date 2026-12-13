@@ -93,7 +93,7 @@ xray-panel-server version
 - `server.listen`: 默认 `"127.0.0.1:8082"`，SSH 隧道模式下保持回环地址即可。
 - `auth.bootstrap_tokens`: 可选静态引导 Token 列表（格式 `xrp_...`）。
 - `auth.fail_limit` / `auth.fail_window_minutes`: IP 认证失败限流阈值与滑窗分钟数。
-- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书目录（acme.sh cert-home + 上传证书落盘；手填证书路径不受此目录限制，任意绝对路径均可，保存时校验证书与私钥配对），以及 stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`）。
+- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir` / `nginx.main_config`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书目录（acme.sh cert-home + 上传证书落盘；手填证书路径不受此目录限制，任意绝对路径均可，保存时校验证书与私钥配对），stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`），以及主配置路径（默认 `/etc/nginx/nginx.conf`，stream include 检测与受管标记块修复的目标文件）。
 
 ## SSH 隧道接入（服务端要求与排查）
 
@@ -114,7 +114,7 @@ xray-panel-server version
 ## Nginx 与共用 443 端口说明
 
 1. **当前生成机制（stream SNI 模式）**：[`internal/nginx`](internal/nginx/templates.go) 在 `stream_dir` 生成**单个** `xray-panel-stream.conf`：`map $ssl_preread_server_name` 按 SNI 分流，节点域名直通 Xray 的 `127.0.0.1:<port>`（Xray 自己终结 TLS，见下），面板 / 订阅 / API / 测速域名转到内网 HTTP `127.0.0.1:8443`。面板里加一个入站，Apply 时自动重生成这一个文件，**不用手改 `nginx.conf`**。
-   - **前置要求**：Nginx 须带 `--with-stream` 与 `--with-stream_ssl_preread_module`（Debian/Ubuntu 装 `nginx-full` 即有，`nginx -V` 核对）；主 `nginx.conf` 顶层须有 `stream { include /etc/nginx/stream.d/*.conf; }`，否则 stream 文件不会被加载。
+   - **前置要求**：Nginx 须带 `--with-stream` 与 `--with-stream_ssl_preread_module`（Debian/Ubuntu 装 `nginx-full` 即有，`nginx -V` 核对）；主 `nginx.conf`（`nginx.main_config`，默认 `/etc/nginx/nginx.conf`）顶层须有 `stream { include /etc/nginx/stream.d/*.conf; }`，否则 stream 文件不会被加载。缺失时启用订阅/API 反代的响应会带警告，并指向桌面端「预览并修复 nginx.conf」：后端接口 `GET /api/v1/nginx/stream-include`（状态 `ready|missing|conflict|unknown`）、`GET .../preview`（只预览 diff 不写文件）、`POST .../apply`（幂等写入受管标记块 `# BEGIN/END xray-panel managed stream`，或往现有 `stream` 块插带标记的 include 行；改前备份 `<main_config>.bak.<时间戳>`，同目录临时文件 `nginx -t -c` 校验通过后原子替换并 reload，校验失败回滚不改原文件）。手动写了等价 include 视为已就绪不重复写；主配置里已有 `http` server 或非受管 `stream` server 占用 443 时判定冲突并拒绝自动修改（被 include 的其他文件不扫描，只给警告，靠 `nginx -t` 兜底）。
    - **Xray 侧**：绑定了域名 + 证书的入站改为 `security: tls`（`serverName` 为该入站域名，ALPN 按传输写死且与订阅一致：xhttp/gRPC 为 `h2`，ws 为 `http/1.1`；`type=cdn` 的域名还会生成 `sockopt.trustedXForwardedFor=[CF-Connecting-IP]` 取真实 IP），监听恒为 TCP `127.0.0.1:<port>`（端口 0/随机自动分配，手动端口与已有入站及 `api_port` 查重复）。没有域名的入站同为回环 TCP（`security: none`，经隧道/本地反代接入）。WireGuard 入站监听 `::` 双栈 UDP。
 2. **与现有站点共用 443**：`stream` 占了 443，任何 `http` server 都不能再 `listen 443`，只能走内网 `8443` 再由 stream 转发。
    - **节点域名与订阅 / API / 测速域名必须不同**：一个 SNI 只能去一个地方，同名会在 Apply 时报错。订阅与 API 可以共用一个域名（都去 `8443`，在同一个文件里合并）。

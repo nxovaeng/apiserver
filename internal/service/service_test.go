@@ -44,6 +44,7 @@ func setupTestEnv(t *testing.T) (*gorm.DB, *config.Config, string) {
 	cfg.Database.Path = filepath.Join(tmpDir, "panel.db")
 	cfg.Nginx.ConfigDir = filepath.Join(tmpDir, "nginx", "conf.d")
 	cfg.Nginx.StreamDir = filepath.Join(tmpDir, "nginx", "stream.d")
+	cfg.Nginx.MainConfig = filepath.Join(tmpDir, "nginx", "nginx.conf")
 	cfg.Nginx.CertDir = filepath.Join(tmpDir, "acme")
 	cfg.Nginx.ReloadCmd = "true"
 	cfg.Nginx.TestCmd = "true"
@@ -239,7 +240,7 @@ func TestDomainsInboundsAndNginxLifecycle(t *testing.T) {
 		t.Fatalf("unexpected imported domain: %+v", dom)
 	}
 
-	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 	nginxGen.SetDB(db)
 	nginxGen.SetReloadCmd("true")
 
@@ -462,7 +463,7 @@ esac
 	}
 	cfg.Xray.BinaryPath = fakeXray
 
-	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 	nginxGen.SetDB(db)
 	nginxGen.SetReloadCmd("true")
 
@@ -822,7 +823,7 @@ func TestCertificateUploadACMEIssueAndSubNginxProxy(t *testing.T) {
 	}
 
 	// 3. Subscription Nginx proxy standalone & shared inbound + disable cleanup
-	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 	nginxGen.SetDB(db)
 	nginxGen.SetReloadCmd("true")
 	nginxGen.SetPanelListen("127.0.0.1:8082")

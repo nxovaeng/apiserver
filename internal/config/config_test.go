@@ -52,3 +52,29 @@ func TestLoadPVPNCheckURLs(t *testing.T) {
 		t.Errorf("Load with a non-http(s) ip_check_url succeeded, want a validation error")
 	}
 }
+
+func TestLoadNginxMainConfig(t *testing.T) {
+	dir := t.TempDir()
+	base := "server:\n  listen: \"127.0.0.1:8082\"\ndatabase:\n  path: \"/tmp/x.db\"\n"
+
+	def := writeTestConfig(t, dir, "default.yaml", base)
+	cfg, err := Load(def)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.Nginx.MainConfig != DefaultNginxMainConfig || DefaultNginxMainConfig != "/etc/nginx/nginx.conf" {
+		t.Errorf("MainConfig = %q, want /etc/nginx/nginx.conf", cfg.Nginx.MainConfig)
+	}
+	if got := Default().Nginx.MainConfig; got != "/etc/nginx/nginx.conf" {
+		t.Errorf("Default().Nginx.MainConfig = %q", got)
+	}
+
+	custom := writeTestConfig(t, dir, "custom.yaml", base+"nginx:\n  main_config: \"/usr/local/nginx/conf/nginx.conf\"\n")
+	cfg, err = Load(custom)
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if cfg.Nginx.MainConfig != "/usr/local/nginx/conf/nginx.conf" {
+		t.Errorf("MainConfig = %q, want custom path", cfg.Nginx.MainConfig)
+	}
+}

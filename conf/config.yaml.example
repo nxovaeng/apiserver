@@ -31,6 +31,7 @@ xray:
 nginx:
   config_dir: "/etc/nginx/conf.d"
   stream_dir: "/etc/nginx/stream.d"      # stream SNI 配置目录（生成 xray-panel-stream.conf）
+  main_config: "/etc/nginx/nginx.conf"   # 主 nginx.conf；顶层须有 stream { include /etc/nginx/stream.d/*.conf; }，桌面端可预览并修复（受管标记块）
   reload_cmd: "systemctl reload nginx"
   cert_dir: "/root/.acme.sh"            # acme.sh cert-home + 上传证书落盘目录；手填证书路径不受此目录限制，任意绝对路径均可
 

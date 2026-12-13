@@ -82,7 +82,7 @@ func TestGenerateStreamConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	confDir := tmpDir + "/conf.d"
 	streamDir := tmpDir + "/stream.d"
-	gen := NewGenerator(confDir, streamDir)
+	gen := NewGenerator(confDir, streamDir, filepath.Join(tmpDir, "nginx.conf"))
 
 	inbounds := []models.Inbound{
 		{ID: "in-1", Tag: "vless-xhttp", Enabled: true, Port: 18443, ActualDomain: "node-direct.example.com", Domain: &models.Domain{Domain: "node-direct.example.com"}},
@@ -131,7 +131,7 @@ func TestGenerateStreamConfig(t *testing.T) {
 		t.Errorf("expected invalid domain error")
 	}
 	// No stream dir configured: hard error.
-	badGen := NewGenerator(confDir, "")
+	badGen := NewGenerator(confDir, "", filepath.Join(tmpDir, "nginx.conf"))
 	if err := badGen.GenerateStreamConfig(inbounds, nil); err == nil {
 		t.Errorf("expected error when stream_dir is empty")
 	}
@@ -194,7 +194,7 @@ func TestAPIConfigTmplExposesAPIWithSSEAndBlocksRoot(t *testing.T) {
 
 func TestConfigGeneratorTestConfigBehavior(t *testing.T) {
 	tmpDir := t.TempDir()
-	gen := NewGenerator(tmpDir, tmpDir)
+	gen := NewGenerator(tmpDir, tmpDir, filepath.Join(tmpDir, "nginx.conf"))
 
 	// Temp dir with default "nginx -t" must skip host /etc/nginx/nginx.conf check
 	if err := gen.TestConfig(); err != nil {
@@ -217,17 +217,17 @@ func TestConfigGeneratorTestConfigBehavior(t *testing.T) {
 func TestValidateStreamDirAndIncludeWarning(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	if err := NewGenerator(tmpDir, "").ValidateStreamDir(); err == nil || !strings.Contains(err.Error(), "stream_dir 未配置") {
+	if err := NewGenerator(tmpDir, "", filepath.Join(tmpDir, "nginx.conf")).ValidateStreamDir(); err == nil || !strings.Contains(err.Error(), "stream_dir 未配置") {
 		t.Fatalf("empty stream_dir: err=%v", err)
 	}
 	fileAsDir := filepath.Join(tmpDir, "not-a-dir")
 	if err := os.WriteFile(fileAsDir, []byte("x"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewGenerator(tmpDir, fileAsDir).ValidateStreamDir(); err == nil {
+	if err := NewGenerator(tmpDir, fileAsDir, filepath.Join(tmpDir, "nginx.conf")).ValidateStreamDir(); err == nil {
 		t.Fatalf("file as stream_dir: expected error")
 	}
-	gen := NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"))
+	gen := NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"), filepath.Join(tmpDir, "nginx.conf"))
 	if err := gen.ValidateStreamDir(); err != nil {
 		t.Fatalf("creatable stream_dir: %v", err)
 	}

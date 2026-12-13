@@ -211,7 +211,7 @@ func TestApplySubscriptionNginxWithPickedCertID(t *testing.T) {
 	if err := upsertSettingKV(db, "sub_domain", "sub.example.com"); err != nil {
 		t.Fatal(err)
 	}
-	gen := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"))
+	gen := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"), filepath.Join(tmpDir, "nginx.conf"))
 	gen.SetDB(db)
 	gen.SetReloadCmd("true")
 	gen.SetTestCmd("true")
@@ -276,7 +276,7 @@ func TestApplySubscriptionNginxStreamPrereqs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	noStream := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), "")
+	noStream := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), "", filepath.Join(tmpDir, "nginx.conf"))
 	noStream.SetDB(db)
 	noStream.SetReloadCmd("true")
 	noStream.SetTestCmd("true")
@@ -291,7 +291,7 @@ func TestApplySubscriptionNginxStreamPrereqs(t *testing.T) {
 		t.Fatalf("endpoint config written despite stream_dir failure: %v", err)
 	}
 
-	gen := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"))
+	gen := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"), filepath.Join(tmpDir, "nginx.conf"))
 	gen.SetDB(db)
 	gen.SetReloadCmd("true")
 	gen.SetTestCmd("true")

@@ -28,6 +28,7 @@ const ManagedHeader = "# Managed by Xray Panel"
 type ConfigGenerator struct {
 	configDir        string
 	streamDir        string
+	mainConfig       string
 	reloadCmd        string
 	testCmd          string
 	db               *gorm.DB
@@ -37,13 +38,20 @@ type ConfigGenerator struct {
 	// in tests. Nil means run the real command, but only against the
 	// system config dir (temp-dir tests must not inspect host nginx).
 	nginxDump func() ([]byte, error)
+	// streamIncludeTestFunc overrides `nginx -t -c <tempfile>`
+	// validation for the managed stream include apply (tests).
+	streamIncludeTestFunc func(path string) error
 }
 
-// NewGenerator creates a new Nginx config generator.
-func NewGenerator(configDir, streamDir string) *ConfigGenerator {
+// NewGenerator creates a new Nginx config generator. mainConfig is
+// the main nginx.conf checked (and, on explicit apply, patched with a
+// managed marker block) for the stream include; empty means
+// DefaultMainConfig.
+func NewGenerator(configDir, streamDir, mainConfig string) *ConfigGenerator {
 	return &ConfigGenerator{
 		configDir:        configDir,
 		streamDir:        streamDir,
+		mainConfig:       mainConfig,
 		reloadCmd:        "systemctl reload nginx",
 		testCmd:          "nginx -t",
 		panelListen:      "127.0.0.1:8082",
@@ -112,8 +120,14 @@ func (g *ConfigGenerator) Reload() error {
 	if len(parts) == 0 {
 		return fmt.Errorf("empty reload command")
 	}
-	cmd := exec.Command(parts[0], parts[1:]...)
-	return cmd.Run()
+	out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%s: %w", msg, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (g *ConfigGenerator) recordConfig(inboundID, domain, configPath, configType string) error {
@@ -341,7 +355,7 @@ func (g *ConfigGenerator) StreamDir() string {
 func (g *ConfigGenerator) ValidateStreamDir() error {
 	dir := strings.TrimSpace(g.streamDir)
 	if dir == "" {
-		return fmt.Errorf("nginx stream_dir 未配置：请在 apiserver 配置中设置 nginx.stream_dir（默认 /etc/nginx/stream.d），并在主 nginx.conf 顶层加入 stream { include /etc/nginx/stream.d/*.conf; }")
+		return fmt.Errorf("nginx stream_dir 未配置：请在 apiserver 配置中设置 nginx.stream_dir（默认 /etc/nginx/stream.d），并在主 nginx.conf 顶层加入 stream { include /etc/nginx/stream.d/*.conf; }（或在桌面端「预览并修复 nginx.conf」）")
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("nginx stream_dir %s 不存在且无法创建（不可写）: %w", dir, err)
@@ -363,17 +377,35 @@ func (g *ConfigGenerator) ValidateStreamDir() error {
 	return nil
 }
 
-// StreamIncludeWarning reports whether the running nginx configuration
-// actually includes the managed stream file. Writing the file is not
-// enough: without `stream { include <stream_dir>/*.conf; }` at the top
-// level of the main nginx.conf, nginx never loads it and the SNI route
-// silently does nothing. Detection uses `nginx -T` (full config dump);
-// a missing include or a failed detection returns a warning string for
-// the caller to surface, never an error that blocks the enable.
-// Non-system config dirs (tests) skip detection unless a dump function
-// was injected.
+// StreamIncludeWarning reports whether nginx actually loads the
+// managed stream file. Writing the file is not enough: without
+// `stream { include <stream_dir>/*.conf; }` at the top level of the
+// main nginx.conf, nginx never loads it and the SNI route silently
+// does nothing.
+//
+// Detection parses the main config first (see stream_include.go):
+// ready means no warning, missing/conflict warn and point at the
+// desktop 「预览并修复 nginx.conf」 flow. Only when the main config
+// cannot be read or parsed (unknown) does the `nginx -T` dump act as
+// a supplement: if the running config demonstrably includes the
+// stream file there is nothing to warn about, otherwise the warning
+// stands. A failed detection also warns, never blocks the enable.
+// Non-system config dirs (tests) skip the dump unless one was
+// injected, so temp-dir tests never inspect the host nginx; a parsed
+// main config in a temp dir is still honoured because it was
+// explicitly injected.
 func (g *ConfigGenerator) StreamIncludeWarning() string {
-	includeHint := fmt.Sprintf("请在主 nginx.conf 顶层加入 stream { include %s/*.conf; } 后 reload nginx", strings.TrimSpace(g.streamDir))
+	fixHint := "请在桌面端「预览并修复 nginx.conf」预览并修复，或手动在主 nginx.conf 顶层加入 stream { include " + strings.TrimSpace(g.streamDir) + "/*.conf; } 后 reload nginx"
+	a := g.analyzeStreamInclude()
+	switch a.status {
+	case StreamIncludeReady:
+		return ""
+	case StreamIncludeMissing:
+		return "未检测到 nginx 已 include stream 配置 " + g.StreamConfigPath() + "：文件已写入但 nginx 不会加载，SNI 路由不会生效；" + fixHint
+	case StreamIncludeConflict:
+		return "检测到 nginx 443 冲突，stream SNI 路由可能不生效：" + strings.Join(a.conflicts, "；") + "；" + fixHint
+	}
+	// Unknown: fall back to the nginx -T dump as a supplement.
 	var out []byte
 	var err error
 	if g.nginxDump != nil {
@@ -383,18 +415,18 @@ func (g *ConfigGenerator) StreamIncludeWarning() string {
 			return ""
 		}
 		if _, lookErr := exec.LookPath("nginx"); lookErr != nil {
-			return "无法检测 nginx 是否已 include stream 配置（未找到 nginx 命令）；" + includeHint
+			return "无法检测 nginx 是否已 include stream 配置（未找到 nginx 命令；" + a.message + "）；" + fixHint
 		}
 		out, err = exec.Command("nginx", "-T").CombinedOutput()
 	}
 	if err != nil {
-		return fmt.Sprintf("无法检测 nginx 是否已 include stream 配置（nginx -T 失败: %v）；%s", err, includeHint)
+		return fmt.Sprintf("无法检测 nginx 是否已 include stream 配置（nginx -T 失败: %v；%s）；%s", err, a.message, fixHint)
 	}
 	dump := string(out)
 	if strings.Contains(dump, StreamConfigFileName) || strings.Contains(dump, "$ssl_preread_server_name") {
 		return ""
 	}
-	return "未检测到 nginx 已 include stream 配置 " + g.StreamConfigPath() + "：文件已写入但 nginx 不会加载，SNI 路由不会生效；" + includeHint
+	return "未检测到 nginx 已 include stream 配置 " + g.StreamConfigPath() + "：文件已写入但 nginx 不会加载，SNI 路由不会生效（" + a.message + "）；" + fixHint
 }
 
 // effectiveInboundDomain returns the domain an inbound is reached at:

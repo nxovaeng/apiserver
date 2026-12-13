@@ -20,7 +20,7 @@ func setupSpeedtest(t *testing.T) (*service.SpeedtestService, string) {
 		t.Fatal(err)
 	}
 	cfg.Speedtest.FileDir = filepath.Join(tmpDir, "speedtest")
-	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 	nginxGen.SetReloadCmd("true")
 	return service.NewSpeedtestService(db, cfg, nginxGen), tmpDir
 }
@@ -154,7 +154,7 @@ func TestSpeedtestHTTPSConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Speedtest.FileDir = filepath.Join(tmpDir, "speedtest")
-	nginxGen := nginx.NewGenerator(filepath.Join(tmpDir, "nginx", "conf.d"), filepath.Join(tmpDir, "nginx", "stream.d"))
+	nginxGen := nginx.NewGenerator(filepath.Join(tmpDir, "nginx", "conf.d"), filepath.Join(tmpDir, "nginx", "stream.d"), filepath.Join(tmpDir, "nginx", "nginx.conf"))
 	nginxGen.SetReloadCmd("true")
 	svc := service.NewSpeedtestService(db, cfg, nginxGen)
 

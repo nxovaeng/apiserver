@@ -39,6 +39,7 @@ XRAY_CONF_DIR="/usr/local/etc/xray"
 XRAY_ASSETS_DIR="/usr/local/share/xray"
 NGINX_CONF_DIR="/etc/nginx/conf.d"
 NGINX_STREAM_DIR="/etc/nginx/stream.d"
+NGINX_MAIN_CONFIG="/etc/nginx/nginx.conf"
 
 REPO="${XRAY_PANEL_SERVER_REPO:-nxovaeng/apiserver}"
 DEFAULT_LISTEN="127.0.0.1:8082"
@@ -257,7 +258,10 @@ update_geo() {
 }
 
 prepare_nginx() {
-    mkdir -p "${NGINX_CONF_DIR}"
+    mkdir -p "${NGINX_CONF_DIR}" "${NGINX_STREAM_DIR}"
+    if [[ -f "${NGINX_MAIN_CONFIG}" ]] && ! grep -q "${NGINX_STREAM_DIR}" "${NGINX_MAIN_CONFIG}"; then
+        warn "${NGINX_MAIN_CONFIG} 中未检测到 stream include ${NGINX_STREAM_DIR}/*.conf，stream SNI 路由不会生效；可在桌面端「预览并修复 nginx.conf」一键修复"
+    fi
     if [[ -f /etc/nginx/nginx.conf ]] && ! grep -q "${NGINX_CONF_DIR}" /etc/nginx/nginx.conf; then
         warn "/etc/nginx/nginx.conf 中未检测到 include ${NGINX_CONF_DIR}/*.conf，请确认 Nginx http 块会加载受控站点配置"
     fi
@@ -428,6 +432,7 @@ xray:
 nginx:
   config_dir: "${NGINX_CONF_DIR}"
   stream_dir: "${NGINX_STREAM_DIR}"
+  main_config: "${NGINX_MAIN_CONFIG}"   # 主 nginx.conf，stream include 检测/受管标记块修复目标
   reload_cmd: "systemctl reload nginx"
   cert_dir: "/root/.acme.sh"            # acme.sh cert-home + 上传证书落盘目录；手填证书路径不受此目录限制
 

@@ -839,6 +839,50 @@ type SubscriptionNginxResponse struct {
 	Message           string   `json:"message"`
 }
 
+// NginxStreamIncludeStatusResponse is GET /api/v1/nginx/stream-include:
+// whether the main nginx.conf loads the managed stream file.
+// Status is one of ready|missing|conflict|unknown; managed marks a
+// panel-written marker block / include line (vs a manual equivalent).
+type NginxStreamIncludeStatusResponse struct {
+	Status     string   `json:"status"`
+	MainConfig string   `json:"main_config"`
+	StreamDir  string   `json:"stream_dir"`
+	Managed    bool     `json:"managed"`
+	Conflicts  []string `json:"conflicts"`
+	Warnings   []string `json:"warnings"`
+	Message    string   `json:"message"`
+}
+
+// NginxStreamIncludePreviewResponse is GET
+// /api/v1/nginx/stream-include/preview: the change apply would make,
+// without writing any file. Diff/snippet are empty when ready,
+// conflicted, or unknown; insert_position explains where the snippet
+// would go (or why nothing would be inserted).
+type NginxStreamIncludePreviewResponse struct {
+	Status         string   `json:"status"`
+	MainConfig     string   `json:"main_config"`
+	Diff           string   `json:"diff"`
+	Snippet        string   `json:"snippet"`
+	InsertPosition string   `json:"insert_position"`
+	Conflicts      []string `json:"conflicts"`
+	Warnings       []string `json:"warnings"`
+	Message        string   `json:"message"`
+}
+
+// NginxStreamIncludeApplyResponse is POST
+// /api/v1/nginx/stream-include/apply. Applied=false covers the
+// idempotent already-ready case, conflict/unknown refusal, and
+// nginx -t rollback; backup_path is set whenever a backup was taken.
+type NginxStreamIncludeApplyResponse struct {
+	Status     string   `json:"status"`
+	Applied    bool     `json:"applied"`
+	MainConfig string   `json:"main_config"`
+	BackupPath string   `json:"backup_path"`
+	Reloaded   bool     `json:"reloaded"`
+	Warnings   []string `json:"warnings"`
+	Message    string   `json:"message"`
+}
+
 type APINginxResponse struct {
 	Enabled           bool     `json:"enabled"`
 	Domain            string   `json:"domain"`

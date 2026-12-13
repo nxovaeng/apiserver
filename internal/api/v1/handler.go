@@ -915,6 +915,37 @@ func (h *Handler) DisableAPINginx(c *gin.Context) {
 	respondOK(c, res)
 }
 
+// GetNginxStreamInclude handles GET /api/v1/nginx/stream-include.
+func (h *Handler) GetNginxStreamInclude(c *gin.Context) {
+	res, err := h.System.GetNginxStreamIncludeStatus()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// PreviewNginxStreamInclude handles GET /api/v1/nginx/stream-include/preview.
+func (h *Handler) PreviewNginxStreamInclude(c *gin.Context) {
+	res, err := h.System.PreviewNginxStreamInclude()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// ApplyNginxStreamInclude handles POST /api/v1/nginx/stream-include/apply.
+// 写操作会被审计中间件记录。
+func (h *Handler) ApplyNginxStreamInclude(c *gin.Context) {
+	res, err := h.System.ApplyNginxStreamInclude()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
 // GetCFTunnelStatus handles GET /api/v1/tunnels/cf/status.
 func (h *Handler) GetCFTunnelStatus(c *gin.Context) {
 	respondOK(c, h.Tunnels.GetStatus(c.Request.Context()))

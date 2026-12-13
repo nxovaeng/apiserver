@@ -15,6 +15,10 @@ import (
 // collide with the configured api_port (see service validation).
 const DefaultAPIPort = 61085
 
+// DefaultNginxMainConfig is the main nginx.conf checked for the stream
+// include when nginx.main_config is not set.
+const DefaultNginxMainConfig = "/etc/nginx/nginx.conf"
+
 // Config holds all configuration for xray-panel-server.
 type Config struct {
 	Server    ServerConfig    `yaml:"server"`
@@ -98,9 +102,14 @@ type XrayConfig struct {
 type NginxConfig struct {
 	ConfigDir string `yaml:"config_dir"`
 	StreamDir string `yaml:"stream_dir"`
-	ReloadCmd string `yaml:"reload_cmd"`
-	TestCmd   string `yaml:"test_cmd"`
-	CertDir   string `yaml:"cert_dir"`
+	// MainConfig is the main nginx.conf whose top level must carry
+	// `stream { include <stream_dir>/*.conf; }` for the managed stream
+	// file to load. The panel can preview/apply that include as a
+	// managed marker block (see internal/nginx stream include).
+	MainConfig string `yaml:"main_config"`
+	ReloadCmd  string `yaml:"reload_cmd"`
+	TestCmd    string `yaml:"test_cmd"`
+	CertDir    string `yaml:"cert_dir"`
 }
 
 // AcmeConfig holds acme.sh auto-install settings. ArchiveURL/ArchiveSHA256
@@ -154,6 +163,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Xray.APIPort <= 0 {
 		c.Xray.APIPort = DefaultAPIPort
+	}
+	if strings.TrimSpace(c.Nginx.MainConfig) == "" {
+		c.Nginx.MainConfig = DefaultNginxMainConfig
 	}
 	if c.Nginx.ReloadCmd == "" {
 		c.Nginx.ReloadCmd = "systemctl reload nginx"
@@ -289,11 +301,12 @@ func Default() *Config {
 			APIPort:       DefaultAPIPort,
 		},
 		Nginx: NginxConfig{
-			ConfigDir: "/etc/nginx/conf.d",
-			StreamDir: "/etc/nginx/stream.d",
-			ReloadCmd: "systemctl reload nginx",
-			TestCmd:   "nginx -t",
-			CertDir:   "/root/.acme.sh",
+			ConfigDir:  "/etc/nginx/conf.d",
+			StreamDir:  "/etc/nginx/stream.d",
+			MainConfig: DefaultNginxMainConfig,
+			ReloadCmd:  "systemctl reload nginx",
+			TestCmd:    "nginx -t",
+			CertDir:    "/root/.acme.sh",
 		},
 		Speedtest: SpeedtestConfig{
 			FileDir: "/var/www/speedtest",

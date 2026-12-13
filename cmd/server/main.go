@@ -233,7 +233,7 @@ func cmdNginx(args []string) {
 		_ = fs.Parse(rest)
 
 		cfg, db := initSystem(*configPath)
-		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 		ng.SetDB(db)
 		ng.SetPanelListen(cfg.Server.Listen)
 
@@ -248,7 +248,7 @@ func cmdNginx(args []string) {
 		_ = fs.Parse(rest)
 
 		cfg, _ := initSystem(*configPath)
-		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 		if cfg.Nginx.ReloadCmd != "" {
 			ng.SetReloadCmd(cfg.Nginx.ReloadCmd)
 		}
@@ -276,7 +276,7 @@ func cmdNginx(args []string) {
 		}
 
 		cfg, _ := initSystem(*configPath)
-		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
+		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 		if err := ng.GeneratePanelConfig(dom, *certPath, *keyPath, cfg.Server.Listen); err != nil {
 			logger.Fatal("生成面板 Nginx 配置失败: %v", err)
 		}

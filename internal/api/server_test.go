@@ -44,6 +44,7 @@ func setupTestServer(t *testing.T) (*api.Server, string, string) {
 	cfg.Auth.FailWindowMinutes = 5
 	cfg.Nginx.ConfigDir = filepath.Join(tmpDir, "nginx", "conf.d")
 	cfg.Nginx.StreamDir = filepath.Join(tmpDir, "nginx", "stream.d")
+	cfg.Nginx.MainConfig = filepath.Join(tmpDir, "nginx", "nginx.conf")
 	cfg.Nginx.CertDir = filepath.Join(tmpDir, "acme")
 	cfg.Nginx.ReloadCmd = "true"
 	cfg.Nginx.TestCmd = "true"
