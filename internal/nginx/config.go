@@ -33,6 +33,10 @@ type ConfigGenerator struct {
 	db               *gorm.DB
 	panelListen      string
 	speedtestFileDir string
+	// nginxDump overrides `nginx -T` output for stream include detection
+	// in tests. Nil means run the real command, but only against the
+	// system config dir (temp-dir tests must not inspect host nginx).
+	nginxDump func() ([]byte, error)
 }
 
 // NewGenerator creates a new Nginx config generator.
@@ -72,6 +76,12 @@ func (g *ConfigGenerator) SetReloadCmd(cmd string) {
 	if cmd != "" {
 		g.reloadCmd = cmd
 	}
+}
+
+// SetStreamIncludeDumpFunc overrides the `nginx -T` dump used for stream
+// include detection (tests / non-standard nginx installs).
+func (g *ConfigGenerator) SetStreamIncludeDumpFunc(fn func() ([]byte, error)) {
+	g.nginxDump = fn
 }
 
 // SetTestCmd overrides the Nginx config syntax verification command (default "nginx -t").
@@ -318,6 +328,75 @@ func (g *ConfigGenerator) StreamConfigPath() string {
 	return filepath.Join(g.streamDir, StreamConfigFileName)
 }
 
+// StreamDir returns the configured stream_dir (may be empty).
+func (g *ConfigGenerator) StreamDir() string {
+	return strings.TrimSpace(g.streamDir)
+}
+
+// ValidateStreamDir checks the stream prerequisite before any config is
+// written: stream_dir must be configured, exist (created when possible),
+// be a directory, and be writable. Failing here, before the endpoint
+// http config is written, keeps a half-applied state (8443 listener
+// updated but no stream route) from looking like success.
+func (g *ConfigGenerator) ValidateStreamDir() error {
+	dir := strings.TrimSpace(g.streamDir)
+	if dir == "" {
+		return fmt.Errorf("nginx stream_dir 未配置：请在 apiserver 配置中设置 nginx.stream_dir（默认 /etc/nginx/stream.d），并在主 nginx.conf 顶层加入 stream { include /etc/nginx/stream.d/*.conf; }")
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("nginx stream_dir %s 不存在且无法创建（不可写）: %w", dir, err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("nginx stream_dir %s 不可访问: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("nginx stream_dir %s 不是目录", dir)
+	}
+	probe, err := os.CreateTemp(dir, ".xray-panel-write-test-*")
+	if err != nil {
+		return fmt.Errorf("nginx stream_dir %s 不可写: %w", dir, err)
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
+// StreamIncludeWarning reports whether the running nginx configuration
+// actually includes the managed stream file. Writing the file is not
+// enough: without `stream { include <stream_dir>/*.conf; }` at the top
+// level of the main nginx.conf, nginx never loads it and the SNI route
+// silently does nothing. Detection uses `nginx -T` (full config dump);
+// a missing include or a failed detection returns a warning string for
+// the caller to surface, never an error that blocks the enable.
+// Non-system config dirs (tests) skip detection unless a dump function
+// was injected.
+func (g *ConfigGenerator) StreamIncludeWarning() string {
+	includeHint := fmt.Sprintf("请在主 nginx.conf 顶层加入 stream { include %s/*.conf; } 后 reload nginx", strings.TrimSpace(g.streamDir))
+	var out []byte
+	var err error
+	if g.nginxDump != nil {
+		out, err = g.nginxDump()
+	} else {
+		if filepath.Clean(g.configDir) != "/etc/nginx/conf.d" {
+			return ""
+		}
+		if _, lookErr := exec.LookPath("nginx"); lookErr != nil {
+			return "无法检测 nginx 是否已 include stream 配置（未找到 nginx 命令）；" + includeHint
+		}
+		out, err = exec.Command("nginx", "-T").CombinedOutput()
+	}
+	if err != nil {
+		return fmt.Sprintf("无法检测 nginx 是否已 include stream 配置（nginx -T 失败: %v）；%s", err, includeHint)
+	}
+	dump := string(out)
+	if strings.Contains(dump, StreamConfigFileName) || strings.Contains(dump, "$ssl_preread_server_name") {
+		return ""
+	}
+	return "未检测到 nginx 已 include stream 配置 " + g.StreamConfigPath() + "：文件已写入但 nginx 不会加载，SNI 路由不会生效；" + includeHint
+}
+
 // effectiveInboundDomain returns the domain an inbound is reached at:
 // the generated ActualDomain (e.g. a random subdomain for a wildcard
 // domain) wins over the Domain row itself.
@@ -373,8 +452,8 @@ func validStreamDomain(domain string) bool {
 // Adding an inbound in the panel only regenerates this one file on Apply;
 // nobody hand-edits nginx.conf per inbound.
 func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDomains []string) error {
-	if strings.TrimSpace(g.streamDir) == "" {
-		return fmt.Errorf("nginx stream_dir is not configured")
+	if err := g.ValidateStreamDir(); err != nil {
+		return err
 	}
 
 	routes := make([]streamRouteData, 0, len(inbounds)+len(httpDomains))

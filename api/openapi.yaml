@@ -4716,7 +4716,7 @@ components:
 
     SubscriptionNginxResponse:
       type: object
-      required: [enabled, domain, sub_path, config_path, matched_cert_domain, reloaded, message]
+      required: [enabled, domain, sub_path, config_path, matched_cert_domain, stream_config_path, stream_route, reloaded, message]
       properties:
         enabled:
           type: boolean
@@ -4728,6 +4728,17 @@ components:
           type: string
         matched_cert_domain:
           type: string
+        stream_config_path:
+          type: string
+          description: Managed nginx stream SNI file regenerated on enable (empty on disable).
+        stream_route:
+          type: string
+          description: SNI route written for this domain, e.g. "sub.example.com -> 127.0.0.1:8443" (empty on disable).
+        warnings:
+          type: array
+          items:
+            type: string
+          description: Non-blocking warnings, e.g. nginx main config does not include stream.d yet so the written stream file is not loaded.
         reloaded:
           type: boolean
         message:
@@ -4751,7 +4762,7 @@ components:
 
     APINginxResponse:
       type: object
-      required: [enabled, domain, direct_url, config_path, matched_cert_domain, reloaded, message]
+      required: [enabled, domain, direct_url, config_path, matched_cert_domain, stream_config_path, stream_route, reloaded, message]
       properties:
         enabled:
           type: boolean
@@ -4763,6 +4774,17 @@ components:
           type: string
         matched_cert_domain:
           type: string
+        stream_config_path:
+          type: string
+          description: Managed nginx stream SNI file regenerated on enable (empty on disable).
+        stream_route:
+          type: string
+          description: SNI route written for this domain, e.g. "sub.example.com -> 127.0.0.1:8443" (empty on disable).
+        warnings:
+          type: array
+          items:
+            type: string
+          description: Non-blocking warnings, e.g. nginx main config does not include stream.d yet so the written stream file is not loaded.
         reloaded:
           type: boolean
         message:

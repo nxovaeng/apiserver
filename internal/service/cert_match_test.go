@@ -222,6 +222,12 @@ func TestApplySubscriptionNginxWithPickedCertID(t *testing.T) {
 	if err != nil || !resp.Enabled || resp.MatchedCertDomain != "example.com" {
 		t.Fatalf("apply with picked id: resp=%+v err=%v", resp, err)
 	}
+	if resp.StreamRoute != "sub.example.com -> 127.0.0.1:8443" || !strings.HasSuffix(resp.StreamConfigPath, nginx.StreamConfigFileName) {
+		t.Fatalf("stream route/path missing in response: %+v", resp)
+	}
+	if streamBytes, err := os.ReadFile(resp.StreamConfigPath); err != nil || !strings.Contains(string(streamBytes), "sub.example.com 127.0.0.1:8443;") {
+		t.Fatalf("stream file route: err=%v content=%s", err, streamBytes)
+	}
 	if got := models.GetSettingValue(db, "sub_cert_domain_id", ""); got != wild.ID {
 		t.Fatalf("picked id not persisted: %q", got)
 	}
@@ -240,5 +246,64 @@ func TestApplySubscriptionNginxWithPickedCertID(t *testing.T) {
 	resp, err = svc.ApplySubscriptionNginx("")
 	if err != nil || resp.MatchedCertDomain != "example.com" {
 		t.Fatalf("apply without id: resp=%+v err=%v", resp, err)
+	}
+}
+
+// Enabling without stream_dir fails before writing the 8443 endpoint
+// config and rolls the enabled flag back; a missing stream include in
+// the main nginx.conf surfaces as a response warning, not silent success.
+func TestApplySubscriptionNginxStreamPrereqs(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.Init(filepath.Join(tmpDir, "panel.db"))
+	if err != nil {
+		t.Fatalf("database.Init: %v", err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("database.Migrate: %v", err)
+	}
+	certFile := filepath.Join(tmpDir, "fullchain.pem")
+	keyFile := filepath.Join(tmpDir, "key.pem")
+	for _, p := range []string{certFile, keyFile} {
+		if err := os.WriteFile(p, []byte("dummy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dom := models.Domain{Domain: "sub.example.com", Type: models.DomainTypeDirect, CertPath: certFile, KeyPath: keyFile, Enabled: true}
+	if err := db.Create(&dom).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertSettingKV(db, "sub_domain", "sub.example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	noStream := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), "")
+	noStream.SetDB(db)
+	noStream.SetReloadCmd("true")
+	noStream.SetTestCmd("true")
+	svc := NewSystemService(db, nil, noStream)
+	if _, err := svc.ApplySubscriptionNginx(dom.ID); err == nil || !strings.Contains(err.Error(), "stream_dir 未配置") {
+		t.Fatalf("apply without stream_dir: err=%v", err)
+	}
+	if models.GetSubNginxEnabled(db) {
+		t.Fatalf("enabled flag not rolled back after stream_dir failure")
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "conf.d", "sub.example.com.conf")); !os.IsNotExist(err) {
+		t.Fatalf("endpoint config written despite stream_dir failure: %v", err)
+	}
+
+	gen := nginx.NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"))
+	gen.SetDB(db)
+	gen.SetReloadCmd("true")
+	gen.SetTestCmd("true")
+	gen.SetStreamIncludeDumpFunc(func() ([]byte, error) {
+		return []byte("http {}"), nil
+	})
+	svc = NewSystemService(db, nil, gen)
+	resp, err := svc.ApplySubscriptionNginx(dom.ID)
+	if err != nil || !resp.Enabled {
+		t.Fatalf("apply with missing include: resp=%+v err=%v", resp, err)
+	}
+	if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "未检测到") || !strings.Contains(resp.Warnings[0], "stream { include") {
+		t.Fatalf("include warning missing: %+v", resp.Warnings)
 	}
 }

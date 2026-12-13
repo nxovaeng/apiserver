@@ -2,6 +2,7 @@ package nginx
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,5 +211,47 @@ func TestConfigGeneratorTestConfigBehavior(t *testing.T) {
 	gen.SetTestCmd("true")
 	if err := gen.TestConfig(); err != nil {
 		t.Fatalf("expected 'true' testCmd to succeed, got: %v", err)
+	}
+}
+
+func TestValidateStreamDirAndIncludeWarning(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	if err := NewGenerator(tmpDir, "").ValidateStreamDir(); err == nil || !strings.Contains(err.Error(), "stream_dir 未配置") {
+		t.Fatalf("empty stream_dir: err=%v", err)
+	}
+	fileAsDir := filepath.Join(tmpDir, "not-a-dir")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewGenerator(tmpDir, fileAsDir).ValidateStreamDir(); err == nil {
+		t.Fatalf("file as stream_dir: expected error")
+	}
+	gen := NewGenerator(filepath.Join(tmpDir, "conf.d"), filepath.Join(tmpDir, "stream.d"))
+	if err := gen.ValidateStreamDir(); err != nil {
+		t.Fatalf("creatable stream_dir: %v", err)
+	}
+
+	// Include not detected in nginx -T dump: warning with the exact fix.
+	gen.SetStreamIncludeDumpFunc(func() ([]byte, error) {
+		return []byte("http { server { listen 80; } }"), nil
+	})
+	warn := gen.StreamIncludeWarning()
+	if !strings.Contains(warn, "未检测到") || !strings.Contains(warn, "stream { include") {
+		t.Fatalf("missing include warning: %q", warn)
+	}
+	// Included stream file visible in dump: no warning.
+	gen.SetStreamIncludeDumpFunc(func() ([]byte, error) {
+		return []byte("# configuration file /etc/nginx/stream.d/" + StreamConfigFileName + ":\nmap $ssl_preread_server_name $x {}"), nil
+	})
+	if warn := gen.StreamIncludeWarning(); warn != "" {
+		t.Fatalf("included stream file still warned: %q", warn)
+	}
+	// Detection failure: warning, not silence.
+	gen.SetStreamIncludeDumpFunc(func() ([]byte, error) {
+		return nil, fmt.Errorf("boom")
+	})
+	if warn := gen.StreamIncludeWarning(); !strings.Contains(warn, "无法检测") {
+		t.Fatalf("dump failure warning: %q", warn)
 	}
 }

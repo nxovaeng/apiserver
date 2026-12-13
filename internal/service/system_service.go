@@ -226,6 +226,9 @@ func (s *SystemService) ApplySubscriptionNginx(certDomainID string) (*dto.Subscr
 		SubPath:           subPath,
 		ConfigPath:        info.SubConfigPath,
 		MatchedCertDomain: info.SubMatchedCert,
+		StreamConfigPath:  info.StreamConfigPath,
+		StreamRoute:       subDomain + " -> " + nginx.InternalHTTPAddr,
+		Warnings:          info.Warnings,
 		Reloaded:          true,
 		Message:           "订阅域名 Nginx 反代配置已生成并生效（仅放行 " + subPath + "/ 路径）",
 	}, nil
@@ -287,6 +290,9 @@ func (s *SystemService) ApplyAPINginx(certDomainID string) (*dto.APINginxRespons
 		DirectURL:         "https://" + apiDomain,
 		ConfigPath:        info.APIConfigPath,
 		MatchedCertDomain: info.APIMatchedCert,
+		StreamConfigPath:  info.StreamConfigPath,
+		StreamRoute:       apiDomain + " -> " + nginx.InternalHTTPAddr,
+		Warnings:          info.Warnings,
 		Reloaded:          true,
 		Message:           "API 域名 Nginx HTTPS 反代已生效（支持直连 HTTPS 与 Cloudflare CDN，SSE 缓冲已关闭）",
 	}, nil
@@ -332,10 +338,12 @@ func upsertSettingKV(db *gorm.DB, key, val string) error {
 }
 
 type managedNginxSyncInfo struct {
-	SubConfigPath  string
-	SubMatchedCert string
-	APIConfigPath  string
-	APIMatchedCert string
+	SubConfigPath    string
+	SubMatchedCert   string
+	APIConfigPath    string
+	APIMatchedCert   string
+	StreamConfigPath string
+	Warnings         []string
 }
 
 func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool, strictTarget string) (managedNginxSyncInfo, error) {
@@ -434,6 +442,16 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 		}
 	}
 
+	// Stream prerequisite first, before writing anything: if stream_dir
+	// is missing/unwritable the enable must fail here, not after the
+	// 8443 http config was updated with no SNI route pointing at it.
+	// (Certificate resolution above runs earlier, so a cert 400 still
+	// reports as a cert problem and likewise writes nothing.)
+	if err := nginxGen.ValidateStreamDir(); err != nil {
+		return info, NewSystemCommandError(err.Error(), err)
+	}
+	info.StreamConfigPath = nginxGen.StreamConfigPath()
+
 	written, err := nginxGen.SyncEndpointProxies(standalone)
 	if err != nil {
 		return info, NewSystemCommandError("生成端点 Nginx 配置失败: "+err.Error(), err)
@@ -467,6 +485,10 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 
 	if err := nginxGen.TestConfig(); err != nil {
 		return info, NewSystemCommandError("Nginx 配置校验失败 (nginx -t): "+err.Error(), err)
+	}
+	if warn := nginxGen.StreamIncludeWarning(); warn != "" {
+		applogger.Warn("%s", warn)
+		info.Warnings = append(info.Warnings, warn)
 	}
 	if reload {
 		if err := nginxGen.Reload(); err != nil {

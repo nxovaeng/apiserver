@@ -827,23 +827,29 @@ type ApplyNginxRequest struct {
 }
 
 type SubscriptionNginxResponse struct {
-	Enabled           bool   `json:"enabled"`
-	Domain            string `json:"domain"`
-	SubPath           string `json:"sub_path"`
-	ConfigPath        string `json:"config_path"`
-	MatchedCertDomain string `json:"matched_cert_domain"`
-	Reloaded          bool   `json:"reloaded"`
-	Message           string `json:"message"`
+	Enabled           bool     `json:"enabled"`
+	Domain            string   `json:"domain"`
+	SubPath           string   `json:"sub_path"`
+	ConfigPath        string   `json:"config_path"`
+	MatchedCertDomain string   `json:"matched_cert_domain"`
+	StreamConfigPath  string   `json:"stream_config_path"`
+	StreamRoute       string   `json:"stream_route"`
+	Warnings          []string `json:"warnings,omitempty"`
+	Reloaded          bool     `json:"reloaded"`
+	Message           string   `json:"message"`
 }
 
 type APINginxResponse struct {
-	Enabled           bool   `json:"enabled"`
-	Domain            string `json:"domain"`
-	DirectURL         string `json:"direct_url"`
-	ConfigPath        string `json:"config_path"`
-	MatchedCertDomain string `json:"matched_cert_domain"`
-	Reloaded          bool   `json:"reloaded"`
-	Message           string `json:"message"`
+	Enabled           bool     `json:"enabled"`
+	Domain            string   `json:"domain"`
+	DirectURL         string   `json:"direct_url"`
+	ConfigPath        string   `json:"config_path"`
+	MatchedCertDomain string   `json:"matched_cert_domain"`
+	StreamConfigPath  string   `json:"stream_config_path"`
+	StreamRoute       string   `json:"stream_route"`
+	Warnings          []string `json:"warnings,omitempty"`
+	Reloaded          bool     `json:"reloaded"`
+	Message           string   `json:"message"`
 }
 
 // ===== Cloudflare Tunnel =====
