@@ -330,12 +330,12 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 		if hasInboundForDomain(inbounds, domain) {
 			return nil, false, NewValidationError(label + " " + domain + " 与节点域名相同：stream SNI 模式下一个域名只能去一个地方，请给" + label + "用单独的域名")
 		}
-		certDom, err := findMatchingDomainCert(db, domain)
+		certDom, reason, err := findMatchingDomainCert(db, domain)
 		if err != nil {
 			return nil, false, err
 		}
 		if certDom == nil {
-			msg := "未找到匹配" + label + " " + domain + " 的有效 TLS 证书，请先在「域名证书」上传或申请证书"
+			msg := "未找到匹配" + label + " " + domain + " 的有效 TLS 证书：" + reason
 			if strictTarget == targetKey {
 				return nil, false, NewValidationError(msg)
 			}

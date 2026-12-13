@@ -992,38 +992,79 @@ func envWithHome(baseEnv []string, homeVal string, extraEnv []string) []string {
 }
 
 // findMatchingDomainCert locates an enabled direct/cdn Domain with existing cert+key files matching host
-// (exact match first, then *.parent wildcard match).
-func findMatchingDomainCert(db *gorm.DB, host string) (*models.Domain, error) {
+// (exact match first, then *.parent wildcard match). When no usable record
+// exists it returns a nil Domain plus a human-readable reason distinguishing
+// "no record at all", "record disabled", and "record enabled but cert/key
+// file missing", so callers can tell the user what to fix instead of a
+// generic "no certificate" error.
+func findMatchingDomainCert(db *gorm.DB, host string) (*models.Domain, string, error) {
 	target := strings.ToLower(strings.TrimSpace(host))
 	if target == "" {
-		return nil, NewValidationError("域名不能为空")
+		return nil, "", NewValidationError("域名不能为空")
 	}
 
 	var domains []models.Domain
-	if err := db.Where("enabled = ? AND type IN ?", true, []string{string(models.DomainTypeDirect), string(models.DomainTypeCDN)}).
+	if err := db.Where("type IN ?", []string{string(models.DomainTypeDirect), string(models.DomainTypeCDN)}).
 		Order("is_wildcard ASC, created_at DESC").Find(&domains).Error; err != nil {
-		return nil, NewInternalError("查询域名证书失败", err)
+		return nil, "", NewInternalError("查询域名证书失败", err)
 	}
 
-	for i := range domains {
-		d := &domains[i]
-		if strings.EqualFold(d.Domain, target) && fileExists(d.CertPath) && fileExists(d.KeyPath) {
-			return d, nil
+	wildcardName := ""
+	if parts := strings.SplitN(target, ".", 2); len(parts) == 2 {
+		wildcardName = "*." + parts[1]
+	}
+
+	// Candidates in priority order: exact name first, then wildcard.
+	var candidates []*models.Domain
+	for _, name := range []string{target, wildcardName} {
+		if name == "" {
+			continue
 		}
-	}
-
-	parts := strings.SplitN(target, ".", 2)
-	if len(parts) == 2 {
-		wildcardName := "*." + parts[1]
 		for i := range domains {
-			d := &domains[i]
-			if strings.EqualFold(d.Domain, wildcardName) && fileExists(d.CertPath) && fileExists(d.KeyPath) {
-				return d, nil
+			if strings.EqualFold(domains[i].Domain, name) {
+				candidates = append(candidates, &domains[i])
 			}
 		}
 	}
 
-	return nil, nil
+	for _, d := range candidates {
+		if d.Enabled && fileExists(d.CertPath) && fileExists(d.KeyPath) {
+			return d, "", nil
+		}
+	}
+
+	// No usable record: classify why, most actionable first.
+	for _, d := range candidates {
+		if !d.Enabled {
+			continue
+		}
+		var missing []string
+		if !fileExists(d.CertPath) {
+			missing = append(missing, "证书文件不存在: "+pathOrUnset(d.CertPath))
+		}
+		if !fileExists(d.KeyPath) {
+			missing = append(missing, "私钥文件不存在: "+pathOrUnset(d.KeyPath))
+		}
+		return nil, "「域名证书」中有匹配记录 " + d.Domain + "，但" + strings.Join(missing, "；") +
+			"，请检查路径是否正确，或重新申请/上传证书", nil
+	}
+	for _, d := range candidates {
+		if !d.Enabled {
+			return nil, "「域名证书」中有匹配记录 " + d.Domain + "，但该记录已禁用，请先启用它", nil
+		}
+	}
+	names := target
+	if wildcardName != "" {
+		names += " 或 " + wildcardName
+	}
+	return nil, "「域名证书」中没有 " + names + " 的记录，请先在「域名证书」申请/上传证书或手填证书路径", nil
+}
+
+func pathOrUnset(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return "(未填写路径)"
+	}
+	return path
 }
 
 func (s *DomainService) certDir() string {
