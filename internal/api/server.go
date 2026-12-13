@@ -277,6 +277,7 @@ func (s *Server) setupRoutes() {
 		apiV1.POST("/panel/restart", s.v1Handler.RestartPanel)
 		apiV1.GET("/logs", s.v1Handler.GetLogs)
 		apiV1.GET("/logs/stream", s.v1Handler.StreamLogs)
+		apiV1.POST("/logs/clear", s.v1Handler.ClearLogs)
 	}
 
 	// Dynamic subscription route matcher (takes effect immediately when sub_path setting changes)

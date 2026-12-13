@@ -1900,6 +1900,34 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/logs/clear:
+    post:
+      tags: [Xray & System]
+      summary: Clear service logs (truncate files + global journal vacuum)
+      description: |
+        Truncates the service's candidate log files to 0 and runs a global
+        systemd journal cleanup (`journalctl --rotate` + `--vacuum-time=1s`).
+        journald cannot delete a single unit's entries, so the journal part
+        clears ALL services' journal history. Audit records are not touched.
+      operationId: clearLogs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClearLogsRequest"
+      responses:
+        "200":
+          description: Per-item clear result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearLogsEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /{sub_path}/{path}:
     get:
       tags: [Subscriptions]
@@ -4896,6 +4924,41 @@ components:
           enum: [true]
         data:
           $ref: "#/components/schemas/LogsResponse"
+
+    ClearLogsRequest:
+      type: object
+      properties:
+        service:
+          type: string
+          enum: [xray, panel, wireguard, nginx]
+          default: xray
+
+    ClearLogsResponse:
+      type: object
+      required: [service, truncated_files, journal_cleared, warnings]
+      properties:
+        service:
+          type: string
+          enum: [xray, panel, wireguard, nginx]
+        truncated_files:
+          type: array
+          items: { type: string }
+        journal_cleared:
+          type: boolean
+          description: True when the global journal vacuum ran (all units, not just this service)
+        warnings:
+          type: array
+          items: { type: string }
+
+    ClearLogsEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: "#/components/schemas/ClearLogsResponse"
 
     # ===== Subscriptions =====
     SubscriptionUserSummary:

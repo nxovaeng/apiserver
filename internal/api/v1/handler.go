@@ -1008,6 +1008,21 @@ func (h *Handler) GetLogs(c *gin.Context) {
 	respondOK(c, res)
 }
 
+// ClearLogs handles POST /api/v1/logs/clear. 写操作会被审计中间件记录。
+func (h *Handler) ClearLogs(c *gin.Context) {
+	var req dto.ClearLogsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondServiceError(c, service.NewValidationError("请求体无效: "+err.Error()))
+		return
+	}
+	res, err := h.System.ClearLogs(req.Service)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
 // StreamLogs handles GET /api/v1/logs/stream (SSE).
 func (h *Handler) StreamLogs(c *gin.Context) {
 	svcName := c.DefaultQuery("service", "xray")

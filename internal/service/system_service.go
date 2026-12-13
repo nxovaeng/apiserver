@@ -812,6 +812,27 @@ func (s *SystemService) GetLogs(serviceName string, lines int) (*dto.LogsRespons
 	}, nil
 }
 
+// ClearLogs 清理某服务日志：文件日志 truncate + journal 全局清理
+// （journald 无法只清单个服务，响应分项报告）。审计记录不在清理范围。
+func (s *SystemService) ClearLogs(serviceName string) (*dto.ClearLogsResponse, error) {
+	if serviceName == "" {
+		serviceName = system.LogSourceXray
+	}
+	if !system.IsValidLogSource(serviceName) {
+		return nil, NewValidationError("不支持的日志服务名，允许值: xray, panel, wireguard, nginx")
+	}
+	res, err := system.ClearServiceLogs(serviceName)
+	if err != nil {
+		return nil, NewSystemCommandError("清理日志失败", err)
+	}
+	return &dto.ClearLogsResponse{
+		Service:        res.Service,
+		TruncatedFiles: res.TruncatedFiles,
+		JournalCleared: res.JournalCleared,
+		Warnings:       res.Warnings,
+	}, nil
+}
+
 func resolveXrayTestConfigDir(cfg *config.Config) string {
 	if cfg != nil && strings.TrimSpace(cfg.Xray.TestConfigDir) != "" {
 		return strings.TrimSpace(cfg.Xray.TestConfigDir)
