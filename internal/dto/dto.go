@@ -20,7 +20,7 @@ type Pagination struct {
 }
 
 // PaginationAll returns every row without paging (internal use only, e.g.
-// CLI token listing and scan-import responses that must not truncate).
+// CLI token listing that must not truncate).
 // Do not mutate the returned value.
 var PaginationAll = Pagination{Page: 1, All: true}
 
@@ -269,6 +269,7 @@ type InboundEndpointDTO struct {
 	SNI       string `json:"sni"`
 	Host      string `json:"host"`
 	Path      string `json:"path"`
+	Mode      string `json:"mode"`
 	Enabled   bool   `json:"enabled"`
 	SortOrder int    `json:"sort_order"`
 }
@@ -283,6 +284,7 @@ type UpsertInboundEndpointRequest struct {
 	SNI       string `json:"sni"`
 	Host      string `json:"host"`
 	Path      string `json:"path"`
+	Mode      string `json:"mode"`
 	Enabled   *bool  `json:"enabled"`
 	SortOrder int    `json:"sort_order"`
 }
@@ -293,13 +295,11 @@ type InboundDTO struct {
 	Protocol       string               `json:"protocol"`
 	Transport      string               `json:"transport"`
 	Port           int                  `json:"port"`
-	Listen         string               `json:"listen"`
 	DomainID       string               `json:"domain_id"`
 	Domain         *DomainSummaryDTO    `json:"domain"`
 	Path           string               `json:"path"`
 	ServiceName    string               `json:"service_name"`
 	Host           string               `json:"host"`
-	Mode           string               `json:"mode"`
 	ActualDomain   string               `json:"actual_domain"`
 	CustomSNI      string               `json:"custom_sni"`
 	Endpoints      []InboundEndpointDTO `json:"endpoints"`
@@ -310,8 +310,6 @@ type InboundDTO struct {
 	WGLocalIP      string               `json:"wg_local_ip"`
 	ExcludeFromSub bool                 `json:"exclude_from_sub"`
 	Enabled        bool                 `json:"enabled"`
-	UseUDS         bool                 `json:"use_uds"`
-	SocketPath     string               `json:"socket_path"`
 	Remark         string               `json:"remark"`
 	CreatedAt      time.Time            `json:"created_at"`
 	UpdatedAt      time.Time            `json:"updated_at"`
@@ -329,12 +327,10 @@ type UpsertInboundRequest struct {
 	Protocol    string `json:"protocol"`
 	Transport   string `json:"transport"`
 	Port        int    `json:"port"`
-	Listen      string `json:"listen"`
 	DomainID    string `json:"domain_id"`
 	Path        string `json:"path"`
 	ServiceName string `json:"service_name"`
 	Host        string `json:"host"`
-	Mode        string `json:"mode"`
 	CustomSNI   string `json:"custom_sni"`
 	// Endpoints replaces the whole endpoint set when present
 	// (including an empty array, which clears it). Omitting the
@@ -346,7 +342,6 @@ type UpsertInboundRequest struct {
 	WGMTU          int                            `json:"wg_mtu"`
 	WGLocalIP      string                         `json:"wg_local_ip"`
 	ExcludeFromSub bool                           `json:"exclude_from_sub"`
-	UseUDS         *bool                          `json:"use_uds"`
 	Enabled        *bool                          `json:"enabled"`
 	RandomPort     bool                           `json:"random_port"`
 	RandomPath     bool                           `json:"random_path"`
@@ -577,34 +572,6 @@ type UpsertDomainRequest struct {
 	CertPath   string `json:"cert_path"`
 	KeyPath    string `json:"key_path"`
 	Enabled    *bool  `json:"enabled"`
-}
-
-type CertificateInfo struct {
-	Domain       string    `json:"domain"`
-	Domains      []string  `json:"domains"`
-	CertPath     string    `json:"cert_path"`
-	KeyPath      string    `json:"key_path"`
-	ExpiryDate   time.Time `json:"expiry_date"`
-	DaysToExpiry int       `json:"days_to_expiry"`
-	Status       string    `json:"status"`
-	Issuer       string    `json:"issuer"`
-	IsWildcard   bool      `json:"is_wildcard"`
-	Exists       bool      `json:"exists"`
-}
-
-type ScanCertificatesResponse struct {
-	CertDir      string            `json:"cert_dir"`
-	Certificates []CertificateInfo `json:"certificates"`
-	Count        int               `json:"count"`
-}
-
-type ScanImportCertificatesResponse struct {
-	CertDir       string      `json:"cert_dir"`
-	ImportedCount int         `json:"imported_count"`
-	UpdatedCount  int         `json:"updated_count"`
-	SkippedCount  int         `json:"skipped_count"`
-	Errors        []string    `json:"errors"`
-	Domains       []DomainDTO `json:"domains"`
 }
 
 type ImportCertRequest struct {

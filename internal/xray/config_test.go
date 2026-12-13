@@ -32,8 +32,8 @@ func TestServerModeXrayConfigGeneration(t *testing.T) {
 	}
 
 	inbounds := []models.Inbound{
-		{ID: "in-1", Tag: "vless-xhttp", Protocol: models.ProtocolVLESS, Transport: models.TransportXHTTP, Path: "/abc", UseUDS: true, Enabled: true},
-		{ID: "in-2", Tag: "trojan-grpc", Protocol: models.ProtocolTrojan, Transport: models.TransportGRPC, ServiceName: "svc", Port: 20001, UseUDS: false, Enabled: true},
+		{ID: "in-1", Tag: "vless-xhttp", Protocol: models.ProtocolVLESS, Transport: models.TransportXHTTP, Path: "/abc", Port: 20000, Enabled: true},
+		{ID: "in-2", Tag: "trojan-grpc", Protocol: models.ProtocolTrojan, Transport: models.TransportGRPC, ServiceName: "svc", Port: 20001, Enabled: true},
 		{ID: "in-3", Tag: "wg-relay", Protocol: models.ProtocolWireGuard, Transport: models.TransportRAW, Port: 51821, WGSecretKey: priv, WGPublicKey: pub, WGLocalIP: "10.9.0.1/24", Enabled: true},
 		{ID: "in-disabled", Tag: "disabled-ws", Protocol: models.ProtocolVLESS, Transport: models.TransportWS, Path: "/off", Enabled: false},
 	}
@@ -54,7 +54,6 @@ func TestServerModeXrayConfigGeneration(t *testing.T) {
 		SetOutbounds(outbounds).
 		SetRoutingRules(rules).
 		SetAPIPort(config.DefaultAPIPort).
-		SetSocketDir("/dev/shm").
 		SetLogLevel("info").
 		SetDirectDomainStrategy("UseIP").
 		SetEnableTrafficStats(true).
@@ -95,11 +94,11 @@ func TestServerModeXrayConfigGeneration(t *testing.T) {
 	if len(cfg.Inbounds) != 4 {
 		t.Fatalf("expected 4 inbounds, got %d", len(cfg.Inbounds))
 	}
-	if cfg.Inbounds[1].Listen != "/dev/shm/xray-vless-xhttp.sock,0666" {
-		t.Errorf("unexpected UDS listen path: %s", cfg.Inbounds[1].Listen)
+	if cfg.Inbounds[1].Listen != "127.0.0.1" {
+		t.Errorf("expected proxy inbound listen 127.0.0.1, got %s", cfg.Inbounds[1].Listen)
 	}
-	if cfg.Inbounds[3].Listen != "0.0.0.0" {
-		t.Errorf("expected wireguard inbound listen 0.0.0.0, got %s", cfg.Inbounds[3].Listen)
+	if cfg.Inbounds[3].Listen != "::" {
+		t.Errorf("expected wireguard inbound listen :: (dual-stack), got %s", cfg.Inbounds[3].Listen)
 	}
 
 	// Verify routing rule order: api -> ads (priority 10) -> cn (priority 50)
@@ -240,8 +239,8 @@ func TestInboundWithDomainTerminatesTLS(t *testing.T) {
 			{
 				ID: "in-tls", Tag: "vless-xhttp", Protocol: models.ProtocolVLESS,
 				Transport: models.TransportXHTTP, Path: "/x", Port: 18443,
-				UseUDS: true, Enabled: true,
-				Domain: &models.Domain{Domain: "node.example.com", CertPath: "/etc/ssl/node.crt", KeyPath: "/etc/ssl/node.key"},
+				Enabled: true,
+				Domain:  &models.Domain{Domain: "node.example.com", CertPath: "/etc/ssl/node.crt", KeyPath: "/etc/ssl/node.key"},
 			},
 			{
 				ID: "in-wild", Tag: "vless-wild", Protocol: models.ProtocolVLESS,
@@ -266,7 +265,7 @@ func TestInboundWithDomainTerminatesTLS(t *testing.T) {
 		t.Fatalf("expected 4 inbounds, got %d", len(cfg.Inbounds))
 	}
 
-	// XHTTP with a domain: TLS in xray, TCP loopback (UDS ignored), cert by SNI.
+	// XHTTP with a domain: TLS in xray, TCP loopback, cert by SNI.
 	xhttp := cfg.Inbounds[1]
 	if xhttp.StreamSettings.Security != "tls" {
 		t.Errorf("expected security tls, got %q", xhttp.StreamSettings.Security)

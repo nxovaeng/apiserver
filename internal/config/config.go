@@ -92,7 +92,6 @@ type XrayConfig struct {
 	TestConfigDir string `yaml:"test_config_dir"`
 	AssetsPath    string `yaml:"assets_path"`
 	APIPort       int    `yaml:"api_port"`
-	SocketDir     string `yaml:"socket_dir"`
 }
 
 // NginxConfig holds Nginx settings.
@@ -155,9 +154,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Xray.APIPort <= 0 {
 		c.Xray.APIPort = DefaultAPIPort
-	}
-	if c.Xray.SocketDir == "" {
-		c.Xray.SocketDir = "/dev/shm"
 	}
 	if c.Nginx.ReloadCmd == "" {
 		c.Nginx.ReloadCmd = "systemctl reload nginx"
@@ -291,7 +287,6 @@ func Default() *Config {
 			TestConfigDir: "/opt/xray-panel/xray-test",
 			AssetsPath:    "/usr/local/share/xray",
 			APIPort:       DefaultAPIPort,
-			SocketDir:     "/dev/shm",
 		},
 		Nginx: NginxConfig{
 			ConfigDir: "/etc/nginx/conf.d",

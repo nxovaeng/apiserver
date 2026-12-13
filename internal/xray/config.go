@@ -75,7 +75,6 @@ type Generator struct {
 	rules                []models.RoutingRule
 	apiPort              int
 	logLevel             string
-	socketDir            string
 	directDomainStrategy string
 	cnIPFallback         string
 	enableTrafficStats   bool
@@ -87,7 +86,6 @@ func NewGenerator() *Generator {
 	return &Generator{
 		apiPort:              config.DefaultAPIPort,
 		logLevel:             "warning",
-		socketDir:            "/dev/shm",
 		directDomainStrategy: "UseIPv4",
 		enableTrafficStats:   true,
 		enableSniffing:       true,
@@ -124,13 +122,6 @@ func (g *Generator) SetAPIPort(port int) *Generator {
 func (g *Generator) SetLogLevel(level string) *Generator {
 	if level != "" {
 		g.logLevel = level
-	}
-	return g
-}
-
-func (g *Generator) SetSocketDir(dir string) *Generator {
-	if dir != "" {
-		g.socketDir = dir
 	}
 	return g
 }

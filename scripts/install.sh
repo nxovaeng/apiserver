@@ -424,7 +424,6 @@ xray:
   test_config_dir: "${XRAY_TEST_DIR}"
   assets_path: "${XRAY_ASSETS_DIR}"
   api_port: 61085
-  socket_dir: "/dev/shm"
 
 nginx:
   config_dir: "${NGINX_CONF_DIR}"

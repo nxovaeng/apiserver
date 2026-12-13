@@ -12,6 +12,7 @@
   - 滑动窗口 IP 失败限流（429 `RATE_LIMITED`）防暴力枚举。
   - 支持配置文件静态 `auth.bootstrap_tokens` 与 CLI/API 动态签发、吊销和删除。
 - **OpenAPI 3.0 契约**：完整 REST API 定义位于 [`api/openapi.yaml`](api/openapi.yaml)，所有接口统一返回 `{ success, data, error }` JSON 包裹结构。
+- **xhttp path 固定前缀 `/x/`**：入站 path 与优选域名 path 覆盖都归一化到 `/x/` 下（填 `abc` 或 `/abc` 存 `/x/abc`，留空随机生成 `/x/<8位hex>`），方便 CDN Cache Rules 按 `/x/` 前缀一刀 Bypass 禁缓存；ws path、grpc serviceName 不受影响。
 - **动态订阅路由与配置校验**：支持管理后台热修改 `sub_path` 即时生效；应用 Xray 配置前先执行 `xray -test -c` 校验，再同步受控 Nginx 配置（含泛域名通配符证书匹配）。
 
 ## 快速构建
@@ -92,8 +93,7 @@ xray-panel-server version
 - `server.listen`: 默认 `"127.0.0.1:8082"`，SSH 隧道模式下保持回环地址即可。
 - `auth.bootstrap_tokens`: 可选静态引导 Token 列表（格式 `xrp_...`）。
 - `auth.fail_limit` / `auth.fail_window_minutes`: IP 认证失败限流阈值与滑窗分钟数。
-- `xray.socket_dir`: 默认 `"/dev/shm"`，用于高性能 UDS 入站监听。
-- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书扫描目录，以及 stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`）。
+- `nginx.config_dir` / `nginx.cert_dir` / `nginx.stream_dir`: Nginx HTTP 站点配置（`/etc/nginx/conf.d`，内网 8443）及 ACME 证书目录（手动导入路径围栏），以及 stream SNI 配置目录（`/etc/nginx/stream.d`，生成 `xray-panel-stream.conf`）。
 
 ## SSH 隧道接入（服务端要求与排查）
 
@@ -115,12 +115,12 @@ xray-panel-server version
 
 1. **当前生成机制（stream SNI 模式）**：[`internal/nginx`](internal/nginx/templates.go) 在 `stream_dir` 生成**单个** `xray-panel-stream.conf`：`map $ssl_preread_server_name` 按 SNI 分流，节点域名直通 Xray 的 `127.0.0.1:<port>`（Xray 自己终结 TLS，见下），面板 / 订阅 / API / 测速域名转到内网 HTTP `127.0.0.1:8443`。面板里加一个入站，Apply 时自动重生成这一个文件，**不用手改 `nginx.conf`**。
    - **前置要求**：Nginx 须带 `--with-stream` 与 `--with-stream_ssl_preread_module`（Debian/Ubuntu 装 `nginx-full` 即有，`nginx -V` 核对）；主 `nginx.conf` 顶层须有 `stream { include /etc/nginx/stream.d/*.conf; }`，否则 stream 文件不会被加载。
-   - **Xray 侧**：绑定了域名 + 证书的入站改为 `security: tls`（`serverName` 为该入站域名，ALPN 按传输写死且与订阅一致：xhttp/gRPC 为 `h2`，ws 为 `http/1.1`；`type=cdn` 的域名还会生成 `sockopt.trustedXForwardedFor=[CF-Connecting-IP]` 取真实 IP），监听强制为 TCP `127.0.0.1:<port>`——UDS 不能作为 SNI map 的目标，绑定域名时会自动分配 TCP 端口。没有域名的入站保持原样（`security: none`，UDS 或 TCP 回环）。
+   - **Xray 侧**：绑定了域名 + 证书的入站改为 `security: tls`（`serverName` 为该入站域名，ALPN 按传输写死且与订阅一致：xhttp/gRPC 为 `h2`，ws 为 `http/1.1`；`type=cdn` 的域名还会生成 `sockopt.trustedXForwardedFor=[CF-Connecting-IP]` 取真实 IP），监听恒为 TCP `127.0.0.1:<port>`（端口 0/随机自动分配，手动端口与已有入站及 `api_port` 查重复）。没有域名的入站同为回环 TCP（`security: none`，经隧道/本地反代接入）。WireGuard 入站监听 `::` 双栈 UDP。
 2. **与现有站点共用 443**：`stream` 占了 443，任何 `http` server 都不能再 `listen 443`，只能走内网 `8443` 再由 stream 转发。
    - **节点域名与订阅 / API / 测速域名必须不同**：一个 SNI 只能去一个地方，同名会在 Apply 时报错。订阅与 API 可以共用一个域名（都去 `8443`，在同一个文件里合并）。
    - **同域名且已有手写配置文件**：出于安全考虑，本程序不会覆盖首行没有 `# Managed by Xray Panel` 标记的既有配置文件；此时请勿在入站中绑定该域名，改为在入站设置 **自定义 SNI**。
-3. **多优选域名与传输档位**：入站可挂多个 `endpoints`（优选地址/端口/SNI/Host/Path，空字段继承入站值，gRPC 的 endpoint 不能填 Path），订阅（base64/plain/json/clash）按启用 endpoint 一条一条展开，无 endpoint 时回落 SNI 域名:443 单链接。xhttp `mode` 只允许 `packet-up`（默认，空/`auto` 归一）与 `stream-up`，ws/gRPC 带 mode 会被拒绝；xhttp 链接带固定 XMUX 预设（`extra.xmux` / Clash `reuse-settings`，maxConnections=3、hMaxRequestTimes=600-900、hMaxReusableSecs=1800-3000），服务端配置不带 xmux。Xray API 端口默认 `61085`（`xray.api_port`），入站随机/手动端口都会避开它。
-4. **从旧 HTTP 反代版升级**：下一次 Apply 会自动删掉节点域名旧的 `conf.d/<域名>.conf`（http 443），并把有域名的入站改成 Xray TLS 终结 + TCP 回环端口（原来走 UDS 的入站会被分配一个 TCP 端口）。升级前确认：有域名的入站都有证书（无证书的域名入站 Apply 会报错），且 `nginx.conf` 已加 `stream` include。升级后验证：`openssl s_client -connect <IP>:443 -servername <节点域名>` 应返回该域名的证书，空闲 2 分钟不断连。
+3. **多优选域名与传输档位**：入站可挂多个 `endpoints`（优选地址/端口/SNI/Host/Path，空字段继承入站值，gRPC 的 endpoint 不能填 Path），订阅（base64/plain/json/clash）按启用 endpoint 一条一条展开，无 endpoint 时回落 SNI 域名:443 单链接。xhttp `mode` 由客户端按 endpoint 选择（`packet-up` 默认 / `stream-up` / `stream-one`，空=packet-up；非 xhttp 的 endpoint 带 mode 会被拒绝），服务端入站恒 `mode: auto` 三种全接受，同一入站可 CDN 条目 packet-up 与直连条目 stream-up/one 并存；xhttp 链接带固定 XMUX 预设（`extra.xmux` / Clash `reuse-settings`，maxConnections=3、hMaxRequestTimes=600-900、hMaxReusableSecs=1800-3000），服务端配置不带 xmux。Xray API 端口默认 `61085`（`xray.api_port`），入站随机/手动端口都会避开它。
+4. **从旧 HTTP 反代版升级**：下一次 Apply 会自动删掉节点域名旧的 `conf.d/<域名>.conf`（http 443），并把有域名的入站改成 Xray TLS 终结 + TCP 回环端口。升级前确认：有域名的入站都有证书（无证书的域名入站 Apply 会报错），且 `nginx.conf` 已加 `stream` include。升级后验证：`openssl s_client -connect <IP>:443 -servername <节点域名>` 应返回该域名的证书，空闲 2 分钟不断连。
 
 ## 目录结构
 

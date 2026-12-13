@@ -31,7 +31,7 @@ tags:
   - name: Routing
     description: Xray routing rules, presets, and GeoData discovery
   - name: Domains
-    description: Domain management and TLS/ACME certificate scanning
+    description: Domain management and TLS/ACME certificates
   - name: WireGuard
     description: Linux kernel WireGuard (wg0) server and peer management
   - name: Proton VPN
@@ -895,44 +895,10 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
 
-  /api/v1/domains/scan-certs:
-    get:
-      tags: [Domains]
-      summary: Scan configured certificate directory (acme.sh / Let's Encrypt)
-      operationId: scanCertificates
-      responses:
-        "200":
-          description: Discovered certificates
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ScanCertificatesEnvelope"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "404":
-          $ref: "#/components/responses/NotFound"
-
-  /api/v1/domains/scan-import:
-    post:
-      tags: [Domains]
-      summary: Scan certificate directory and upsert discovered domains
-      operationId: scanAndImportCertificates
-      responses:
-        "200":
-          description: Import summary
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ScanImportCertificatesEnvelope"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "404":
-          $ref: "#/components/responses/NotFound"
-
   /api/v1/domains/import-cert:
     post:
       tags: [Domains]
-      summary: Import a single discovered certificate as a domain
+      summary: Import a single certificate by path as a domain
       operationId: importSingleCertificate
       requestBody:
         required: true
@@ -2833,7 +2799,7 @@ components:
 
     InboundEndpointDTO:
       type: object
-      required: [id, remark, address, port, sni, host, path, enabled, sort_order]
+      required: [id, remark, address, port, sni, host, path, mode, enabled, sort_order]
       properties:
         id:
           type: string
@@ -2853,7 +2819,11 @@ components:
           description: Empty inherits the inbound Host
         path:
           type: string
-          description: Empty inherits the inbound path; must be empty for grpc inbounds
+          description: Empty inherits the inbound path; must be empty for grpc inbounds; xhttp overrides are normalised under the fixed /x/ prefix
+        mode:
+          type: string
+          enum: [packet-up, stream-up, stream-one]
+          description: Client-side xhttp mode for this endpoint; empty for non-xhttp inbounds
         enabled:
           type: boolean
         sort_order:
@@ -2881,7 +2851,11 @@ components:
           description: Domain; empty inherits the inbound Host
         path:
           type: string
-          description: Must start with / when set; rejected for grpc inbounds
+          description: Must start with / when set (ws); xhttp values are normalised under the fixed /x/ prefix (abc and /abc become /x/abc, /x alone inherits); rejected for grpc inbounds
+        mode:
+          type: string
+          enum: ["", packet-up, stream-up, stream-one]
+          description: xhttp endpoints only; empty defaults to packet-up; rejected for grpc/ws
         enabled:
           type: boolean
           nullable: true
@@ -2897,12 +2871,10 @@ components:
         - protocol
         - transport
         - port
-        - listen
         - domain_id
         - path
         - service_name
         - host
-        - mode
         - actual_domain
         - custom_sni
         - endpoints
@@ -2913,8 +2885,6 @@ components:
         - wg_local_ip
         - exclude_from_sub
         - enabled
-        - use_uds
-        - socket_path
         - remark
         - created_at
         - updated_at
@@ -2929,8 +2899,7 @@ components:
           $ref: "#/components/schemas/InboundTransport"
         port:
           type: integer
-        listen:
-          type: string
+          description: TCP loopback listen port (proxy) or UDP port (wireguard)
         domain_id:
           type: string
         domain:
@@ -2943,9 +2912,6 @@ components:
           type: string
         host:
           type: string
-        mode:
-          type: string
-          description: xhttp only - packet-up or stream-up; empty for grpc/ws/wireguard
         actual_domain:
           type: string
         custom_sni:
@@ -2968,10 +2934,6 @@ components:
           type: boolean
         enabled:
           type: boolean
-        use_uds:
-          type: boolean
-        socket_path:
-          type: string
         remark:
           type: string
         created_at:
@@ -3025,8 +2987,7 @@ components:
           type: integer
           minimum: 0
           maximum: 65535
-        listen:
-          type: string
+          description: 0 or random_port auto-allocates; manual port must not collide with another inbound or api_port
         domain_id:
           type: string
         path:
@@ -3035,10 +2996,6 @@ components:
           type: string
         host:
           type: string
-        mode:
-          type: string
-          enum: ["", auto, packet-up, stream-up]
-          description: xhttp only; empty/auto normalise to packet-up; rejected for grpc/ws/wireguard
         custom_sni:
           type: string
         endpoints:
@@ -3058,9 +3015,6 @@ components:
           type: string
         exclude_from_sub:
           type: boolean
-        use_uds:
-          type: boolean
-          nullable: true
         enabled:
           type: boolean
           nullable: true
@@ -3735,99 +3689,6 @@ components:
         enabled:
           type: boolean
           nullable: true
-
-    CertificateInfo:
-      type: object
-      required:
-        - domain
-        - domains
-        - cert_path
-        - key_path
-        - expiry_date
-        - days_to_expiry
-        - status
-        - issuer
-        - is_wildcard
-        - exists
-      properties:
-        domain:
-          type: string
-        domains:
-          type: array
-          items:
-            type: string
-        cert_path:
-          type: string
-        key_path:
-          type: string
-        expiry_date:
-          type: string
-          format: date-time
-        days_to_expiry:
-          type: integer
-        status:
-          type: string
-          enum: [valid, expiring_soon, expired, unknown]
-        issuer:
-          type: string
-        is_wildcard:
-          type: boolean
-        exists:
-          type: boolean
-
-    ScanCertificatesResponse:
-      type: object
-      required: [cert_dir, certificates, count]
-      properties:
-        cert_dir:
-          type: string
-        certificates:
-          type: array
-          items:
-            $ref: "#/components/schemas/CertificateInfo"
-        count:
-          type: integer
-
-    ScanCertificatesEnvelope:
-      type: object
-      required: [success, data]
-      properties:
-        success:
-          type: boolean
-          enum: [true]
-        data:
-          $ref: "#/components/schemas/ScanCertificatesResponse"
-
-    ScanImportCertificatesResponse:
-      type: object
-      required: [cert_dir, imported_count, updated_count, skipped_count, errors, domains]
-      properties:
-        cert_dir:
-          type: string
-        imported_count:
-          type: integer
-        updated_count:
-          type: integer
-        skipped_count:
-          type: integer
-        errors:
-          type: array
-          items:
-            type: string
-        domains:
-          type: array
-          items:
-            $ref: "#/components/schemas/DomainDTO"
-
-    ScanImportCertificatesEnvelope:
-      type: object
-      required: [success, data]
-      properties:
-        success:
-          type: boolean
-          enum: [true]
-        data:
-          $ref: "#/components/schemas/ScanImportCertificatesResponse"
 
     ImportCertRequest:
       type: object

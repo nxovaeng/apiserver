@@ -107,13 +107,12 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		return g.generateWireGuardInbound(inbound)
 	}
 
-	// Stream SNI mode: an inbound bound to a domain terminates TLS itself.
-	// Nginx stream only forwards the raw TLS bytes (SNI routing); it never
-	// decrypts, so xray must hold the certificate and speak TLS/H2 on a
-	// TCP loopback port. UDS cannot be the target of an SNI map, so a
-	// domain-bound inbound always uses TCP, regardless of UseUDS.
-	// Inbounds without a domain keep the old behaviour (security none,
-	// UDS or TCP loopback as configured).
+	// Proxy inbounds always listen on TCP 127.0.0.1:<port>. A
+	// domain-bound inbound terminates TLS itself: nginx stream only
+	// forwards the raw TLS bytes (SNI routing) and never decrypts, so
+	// xray must hold the certificate and speak TLS/H2 on the loopback
+	// port. Domain-less inbounds run security none on the same
+	// loopback port, reached through a tunnel / local reverse proxy.
 	var tlsCert, tlsKey, serverName string
 	if inbound.Domain != nil {
 		if d := strings.TrimSpace(inbound.ActualDomain); d != "" {
@@ -130,26 +129,14 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		return nil, fmt.Errorf("inbound %q: domain %q has no TLS certificate; upload or issue a certificate before applying (stream SNI mode terminates TLS in xray)", inbound.Tag, serverName)
 	}
 
-	listen := inbound.Listen
-	if listen == "" {
-		listen = "127.0.0.1"
-	}
-	var port interface{} = inbound.Port
-	if tlsEnabled {
-		if inbound.Port <= 0 {
-			return nil, fmt.Errorf("inbound %q: stream SNI mode requires a TCP port for domain %q; set a port and disable UDS", inbound.Tag, serverName)
-		}
-		listen = "127.0.0.1"
-		port = inbound.Port
-	} else if inbound.UseUDS {
-		listen = inbound.SocketPath(g.socketDir) + ",0666"
-		port = 0
+	if inbound.Port <= 0 {
+		return nil, fmt.Errorf("inbound %q: a TCP port is required (proxy inbounds listen on 127.0.0.1:<port>)", inbound.Tag)
 	}
 
 	config := &InboundConfig{
 		Tag:      inbound.Tag,
-		Listen:   listen,
-		Port:     port,
+		Listen:   "127.0.0.1",
+		Port:     inbound.Port,
 		Protocol: string(inbound.Protocol),
 	}
 
@@ -194,7 +181,9 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		streamSettings.XHTTPSettings = &XHTTPSettings{
 			Path: inbound.Path,
 			Host: inbound.Host,
-			Mode: models.EffectiveXHTTPMode(inbound.Mode),
+			// Mode is chosen by the client per connect target
+			// (endpoint); the server always accepts all three.
+			Mode: "auto",
 		}
 	case models.TransportGRPC:
 		streamSettings.Network = "grpc"
@@ -302,14 +291,11 @@ func (g *Generator) generateWireGuardInbound(inbound models.Inbound) (*InboundCo
 		})
 	}
 
-	listen := inbound.Listen
-	if listen == "" || listen == "127.0.0.1" {
-		listen = "0.0.0.0"
-	}
-
 	return &InboundConfig{
-		Tag:      inbound.Tag,
-		Listen:   listen,
+		Tag: inbound.Tag,
+		// "::" is dual-stack in xray (listens on IPv6 and IPv4
+		// simultaneously; sockopt v6only would restrict it to IPv6).
+		Listen:   "::",
 		Port:     inbound.Port,
 		Protocol: "wireguard",
 		Settings: map[string]interface{}{

@@ -168,6 +168,9 @@ type resolvedEndpoint struct {
 	sni     string
 	host    string
 	path    string
+	// mode is the client-side XHTTP mode for this target
+	// (packet-up default); unused by other transports.
+	mode string
 	// suffix distinguishes fanned-out remarks; empty for the
 	// single-link fallback.
 	suffix string
@@ -213,6 +216,7 @@ func expandEndpoints(inbound models.Inbound) []resolvedEndpoint {
 			sni:     sniDomain,
 			host:    inbound.Host,
 			path:    inbound.Path,
+			mode:    models.XHTTPModePacketUp,
 		}}
 	}
 
@@ -227,6 +231,7 @@ func expandEndpoints(inbound models.Inbound) []resolvedEndpoint {
 			sni:     e.SNI,
 			host:    e.Host,
 			path:    e.Path,
+			mode:    models.EffectiveXHTTPMode(e.Mode),
 		}
 		if r.port == 0 {
 			r.port = 443
@@ -308,7 +313,7 @@ func applyTransportParams(params url.Values, inbound models.Inbound, target reso
 	params.Set("alpn", transportALPN(inbound.Transport))
 	switch inbound.Transport {
 	case models.TransportXHTTP:
-		mode := models.EffectiveXHTTPMode(inbound.Mode)
+		mode := models.EffectiveXHTTPMode(target.mode)
 		params.Set("path", target.path)
 		if target.host != "" {
 			params.Set("host", target.host)
@@ -381,7 +386,7 @@ func generateClashConfig(user models.User, inbounds []models.Inbound) string {
 				if target.host != "" {
 					sb.WriteString(fmt.Sprintf("      host: %s\n", strconv.Quote(target.host)))
 				}
-				sb.WriteString(fmt.Sprintf("      mode: %s\n", models.EffectiveXHTTPMode(inbound.Mode)))
+				sb.WriteString(fmt.Sprintf("      mode: %s\n", models.EffectiveXHTTPMode(target.mode)))
 				// reuse-settings is mihomo's name for XMUX; the
 				// range fields are strings there.
 				sb.WriteString("      reuse-settings:\n")

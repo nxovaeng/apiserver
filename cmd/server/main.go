@@ -235,7 +235,6 @@ func cmdNginx(args []string) {
 		cfg, db := initSystem(*configPath)
 		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
 		ng.SetDB(db)
-		ng.SetSocketDir(cfg.Xray.SocketDir)
 		ng.SetPanelListen(cfg.Server.Listen)
 
 		if err := ng.SyncStreamConfig(); err != nil {

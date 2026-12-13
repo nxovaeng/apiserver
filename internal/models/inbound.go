@@ -1,7 +1,7 @@
 package models
 
 import (
-	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,7 +41,6 @@ type Inbound struct {
 	Protocol  Protocol  `json:"protocol" gorm:"default:vless"`
 	Transport Transport `json:"transport" gorm:"not null"`
 	Port      int       `json:"port" gorm:"not null"`
-	Listen    string    `json:"listen" gorm:"default:127.0.0.1"`
 
 	DomainID string  `json:"domain_id"`
 	Domain   *Domain `json:"domain,omitempty" gorm:"foreignKey:DomainID"`
@@ -49,7 +48,6 @@ type Inbound struct {
 	Path        string `json:"path"`
 	ServiceName string `json:"service_name"`
 	Host        string `json:"host"`
-	Mode        string `json:"mode"`
 
 	ActualDomain string `json:"actual_domain"`
 	CustomSNI    string `json:"custom_sni"`
@@ -68,7 +66,6 @@ type Inbound struct {
 	ExcludeFromSub bool `json:"exclude_from_sub" gorm:"default:false"`
 
 	Enabled   bool      `json:"enabled" gorm:"index"`
-	UseUDS    bool      `json:"use_uds"`
 	Remark    string    `json:"remark"`
 	CreatedAt time.Time `json:"created_at" gorm:"index"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -92,14 +89,6 @@ func (i *Inbound) IsTrojan() bool    { return i.Protocol == ProtocolTrojan }
 func (i *Inbound) IsVLESS() bool     { return i.Protocol == ProtocolVLESS }
 func (i *Inbound) IsWireGuard() bool { return i.Protocol == ProtocolWireGuard }
 
-// SocketPath returns the Unix Domain Socket path for this inbound.
-func (i *Inbound) SocketPath(socketDir string) string {
-	if socketDir == "" {
-		socketDir = "/dev/shm"
-	}
-	return fmt.Sprintf("%s/xray-%s.sock", socketDir, i.Tag)
-}
-
 // InboundEndpoint is one preferred connect address for an inbound
 // (multi preferred-domain fan-out). Empty SNI/Host/Path inherit the
 // inbound's actual domain / Host / Path at subscription time; Path is
@@ -113,6 +102,11 @@ type InboundEndpoint struct {
 	SNI       string `json:"sni"`
 	Host      string `json:"host"`
 	Path      string `json:"path"`
+	// Mode is the client-side XHTTP mode for this connect target
+	// (packet-up/stream-up/stream-one; empty = packet-up). Only
+	// meaningful on xhttp inbounds; the server inbound itself always
+	// runs mode=auto and accepts all three.
+	Mode      string `json:"mode"`
 	Enabled   bool   `json:"enabled" gorm:"index"`
 	SortOrder int    `json:"sort_order"`
 }
@@ -131,23 +125,46 @@ func (e *InboundEndpoint) BeforeCreate(tx *gorm.DB) error {
 	return nil
 }
 
-// XHTTP modes this panel supports. Only two tiers are offered:
-// packet-up (CDN-friendly default) and stream-up. "auto"/"" input is
-// normalised to packet-up at the validation layer; anything else
-// (stream-one included) is rejected on save.
+// XHTTPPathPrefix is the fixed path prefix for every xhttp inbound
+// and endpoint path override, so CDN cache rules can bypass the whole
+// xhttp subtree with one prefix match (e.g. Cloudflare Cache Rules:
+// URI Path starts with /x/ -> Bypass cache).
+const XHTTPPathPrefix = "/x/"
+
+// NormalizeXHTTPPath forces p under XHTTPPathPrefix: "abc" and "/abc"
+// become "/x/abc", "/x/abc" is kept as-is. It returns "" for unset
+// values ("", "/x", "/x/") so callers can substitute a random segment
+// (inbound path) or inherit (endpoint override).
+func NormalizeXHTTPPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.TrimLeft(p, "/")
+	if p == "" || p == "x" || p == "x/" {
+		return ""
+	}
+	if strings.HasPrefix(p, "x/") {
+		return "/" + p
+	}
+	return XHTTPPathPrefix + p
+}
+
+// Client-side XHTTP modes an endpoint may select. The mode is chosen
+// by the client; the server inbound always runs "auto" (accepts all
+// three), so one inbound can fan out CDN endpoints on packet-up and
+// direct endpoints on stream-up/stream-one. Empty means packet-up.
 const (
-	XHTTPModePacketUp = "packet-up"
-	XHTTPModeStreamUp = "stream-up"
+	XHTTPModePacketUp  = "packet-up"
+	XHTTPModeStreamUp  = "stream-up"
+	XHTTPModeStreamOne = "stream-one"
 )
 
-// NormalizeXHTTPMode maps stored/input mode to a supported tier.
-// ok=false for values outside {"", auto, packet-up, stream-up}.
+// NormalizeXHTTPMode maps an endpoint mode to its stored form.
+// ok=false for values outside {"", packet-up, stream-up, stream-one}.
 func NormalizeXHTTPMode(mode string) (string, bool) {
 	switch mode {
-	case "", "auto", XHTTPModePacketUp:
+	case "", XHTTPModePacketUp:
 		return XHTTPModePacketUp, true
-	case XHTTPModeStreamUp:
-		return XHTTPModeStreamUp, true
+	case XHTTPModeStreamUp, XHTTPModeStreamOne:
+		return mode, true
 	default:
 		return "", false
 	}

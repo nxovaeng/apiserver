@@ -577,26 +577,6 @@ func (h *Handler) DeleteDomain(c *gin.Context) {
 	respondOK(c, res)
 }
 
-// ScanCerts handles GET /api/v1/domains/scan-certs.
-func (h *Handler) ScanCerts(c *gin.Context) {
-	res, err := h.Domains.ScanCertificates()
-	if err != nil {
-		respondServiceError(c, err)
-		return
-	}
-	respondOK(c, res)
-}
-
-// ScanImportCerts handles POST /api/v1/domains/scan-import.
-func (h *Handler) ScanImportCerts(c *gin.Context) {
-	res, err := h.Domains.ScanAndImportCertificates()
-	if err != nil {
-		respondServiceError(c, err)
-		return
-	}
-	respondOK(c, res)
-}
-
 // ImportSingleCert handles POST /api/v1/domains/import-cert.
 func (h *Handler) ImportSingleCert(c *gin.Context) {
 	var req dto.ImportCertRequest

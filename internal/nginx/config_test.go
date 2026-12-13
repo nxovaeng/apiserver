@@ -89,7 +89,7 @@ func TestGenerateStreamConfig(t *testing.T) {
 		// Wildcard domain: the generated random subdomain is the SNI.
 		{ID: "in-3", Tag: "vless-wild", Enabled: true, Port: 18445, ActualDomain: "abc123.example.com", Domain: &models.Domain{Domain: "*.example.com", IsWildcard: true}},
 		// No usable TCP port: skipped, not an error.
-		{ID: "in-4", Tag: "vless-uds", Enabled: true, Port: 0, UseUDS: true, ActualDomain: "uds.example.com", Domain: &models.Domain{Domain: "uds.example.com"}},
+		{ID: "in-4", Tag: "vless-noport", Enabled: true, Port: 0, ActualDomain: "noport.example.com", Domain: &models.Domain{Domain: "noport.example.com"}},
 		// No domain at all: skipped.
 		{ID: "in-5", Tag: "wg-relay", Enabled: true, Port: 51820},
 		// Disabled: skipped.
@@ -115,7 +115,7 @@ func TestGenerateStreamConfig(t *testing.T) {
 			t.Errorf("expected stream config to contain %q, got:\n%s", expected, out)
 		}
 	}
-	for _, unexpected := range []string{"uds.example.com", "off.example.com", "51820"} {
+	for _, unexpected := range []string{"noport.example.com", "off.example.com", "51820"} {
 		if strings.Contains(out, unexpected) {
 			t.Errorf("did not expect stream config to contain %q, got:\n%s", unexpected, out)
 		}

@@ -98,26 +98,3 @@ func generateRandomSubdomain() string {
 	}
 	return string(b)
 }
-
-// randomPortExcluding is randomPort that never returns exclude
-// (the xray api_port). Falls back to a deterministic scan if the
-// range is tiny.
-func randomPortExcluding(min, max, exclude int) int {
-	if max <= min {
-		if min == exclude {
-			return min + 1
-		}
-		return min
-	}
-	for i := 0; i < 64; i++ {
-		if p := randomPort(min, max); p != exclude {
-			return p
-		}
-	}
-	for p := min; p <= max; p++ {
-		if p != exclude {
-			return p
-		}
-	}
-	return min
-}

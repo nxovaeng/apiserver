@@ -17,13 +17,13 @@ func TestInboundTransportALPNModeAndCDNSockopt(t *testing.T) {
 	}
 	gen := xray.NewGenerator().SetInbounds([]models.Inbound{
 		{ID: "1", Tag: "xhttp-cdn", Protocol: models.ProtocolVLESS, Transport: models.TransportXHTTP,
-			Path: "/x", Mode: "stream-up", Port: 18443, Enabled: true, Domain: cert(models.DomainTypeCDN)},
+			Path: "/x", Port: 18443, Enabled: true, Domain: cert(models.DomainTypeCDN)},
 		{ID: "2", Tag: "ws-direct", Protocol: models.ProtocolVLESS, Transport: models.TransportWS,
 			Path: "/ws", Port: 18444, Enabled: true, Domain: cert(models.DomainTypeDirect)},
 		{ID: "3", Tag: "grpc-cdn", Protocol: models.ProtocolTrojan, Transport: models.TransportGRPC,
 			ServiceName: "svc", Port: 18445, Enabled: true, Domain: cert(models.DomainTypeCDN)},
-		{ID: "4", Tag: "xhttp-auto", Protocol: models.ProtocolVLESS, Transport: models.TransportXHTTP,
-			Path: "/y", Mode: "auto", Port: 18446, Enabled: true, Domain: cert(models.DomainTypeDirect)},
+		{ID: "4", Tag: "xhttp-direct", Protocol: models.ProtocolVLESS, Transport: models.TransportXHTTP,
+			Path: "/y", Port: 18446, Enabled: true, Domain: cert(models.DomainTypeDirect)},
 	})
 	cfg, err := gen.Generate()
 	if err != nil {
@@ -41,11 +41,17 @@ func TestInboundTransportALPNModeAndCDNSockopt(t *testing.T) {
 	if got := grpc.StreamSettings.TLSSettings.ALPN; len(got) != 1 || got[0] != "h2" {
 		t.Errorf("grpc ALPN = %v, want [h2]", got)
 	}
-	if xhttp.StreamSettings.XHTTPSettings.Mode != "stream-up" {
-		t.Errorf("xhttp mode = %q, want stored stream-up", xhttp.StreamSettings.XHTTPSettings.Mode)
+	// Server-side xhttp mode is always "auto": the client picks the
+	// actual mode per endpoint, the server accepts all three.
+	if xhttp.StreamSettings.XHTTPSettings.Mode != "auto" || auto.StreamSettings.XHTTPSettings.Mode != "auto" {
+		t.Errorf("server xhttp mode = %q / %q, want auto/auto",
+			xhttp.StreamSettings.XHTTPSettings.Mode, auto.StreamSettings.XHTTPSettings.Mode)
 	}
-	if auto.StreamSettings.XHTTPSettings.Mode != "packet-up" {
-		t.Errorf("legacy auto mode = %q, want packet-up", auto.StreamSettings.XHTTPSettings.Mode)
+	// Proxy inbounds always listen on loopback TCP.
+	for _, inb := range cfg.Inbounds[1:] {
+		if inb.Listen != "127.0.0.1" {
+			t.Errorf("inbound %s listen = %q, want 127.0.0.1", inb.Tag, inb.Listen)
+		}
 	}
 
 	// cdn domains trust CF-Connecting-IP; direct domains emit no sockopt.
@@ -68,7 +74,7 @@ func TestInboundTransportALPNModeAndCDNSockopt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "xmux") || strings.Contains(string(raw), "\"extra\"") {
+	if strings.Contains(string(raw), "xmux") || strings.Contains(string(raw), "\"extra\"") || strings.Contains(string(raw), ".sock") {
 		t.Errorf("server config must not contain xmux/extra:\n%s", raw)
 	}
 	if !strings.Contains(string(raw), "\"trustedXForwardedFor\"") {

@@ -50,7 +50,6 @@ func setupTestEnv(t *testing.T) (*gorm.DB, *config.Config, string) {
 	cfg.Xray.ConfigPath = filepath.Join(tmpDir, "xray", "config.json")
 	cfg.Xray.TestConfigDir = filepath.Join(tmpDir, "xray-test")
 	cfg.Xray.AssetsPath = filepath.Join(tmpDir, "xray-assets")
-	cfg.Xray.SocketDir = tmpDir
 
 	return db, cfg, tmpDir
 }
@@ -212,7 +211,7 @@ func TestUserUpdatePreservesImmutableFieldsAndUsesPublicHost(t *testing.T) {
 }
 
 func TestDomainsInboundsAndNginxLifecycle(t *testing.T) {
-	db, cfg, tmpDir := setupTestEnv(t)
+	db, cfg, _ := setupTestEnv(t)
 	if _, err := database.Seed(db, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -228,23 +227,20 @@ func TestDomainsInboundsAndNginxLifecycle(t *testing.T) {
 		t.Fatalf("expected validation error for invalid domain")
 	}
 
-	// Scan and import wildcard cert
-	scanRes, err := domSvc.ScanCertificates()
-	if err != nil || scanRes.Count != 1 || !scanRes.Certificates[0].IsWildcard {
-		t.Fatalf("unexpected scan result: %+v err=%v", scanRes, err)
+	// Manually import the wildcard cert by path
+	domPtr, err := domSvc.ImportSingleCertificate(dto.ImportCertRequest{
+		Domain: "example.com", CertPath: certPath, KeyPath: keyPath,
+	})
+	if err != nil || domPtr == nil {
+		t.Fatalf("unexpected import result: %+v err=%v", domPtr, err)
 	}
-	impRes, err := domSvc.ScanAndImportCertificates()
-	if err != nil || impRes.ImportedCount != 1 || len(impRes.Domains) != 1 {
-		t.Fatalf("unexpected scan-import result: %+v err=%v", impRes, err)
-	}
-	dom := impRes.Domains[0]
+	dom := *domPtr
 	if dom.Domain != "*.example.com" || !dom.IsWildcard || !dom.HasCert {
 		t.Fatalf("unexpected imported domain: %+v", dom)
 	}
 
 	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
 	nginxGen.SetDB(db)
-	nginxGen.SetSocketDir(tmpDir)
 	nginxGen.SetReloadCmd("true")
 
 	inbSvc := service.NewInboundService(db, cfg, nginxGen)
@@ -274,8 +270,8 @@ func TestDomainsInboundsAndNginxLifecycle(t *testing.T) {
 	if !strings.Contains(string(streamBytes), inb.ActualDomain+" 127.0.0.1:") {
 		t.Fatalf("expected stream config to route %s to the inbound port, got:\n%s", inb.ActualDomain, string(streamBytes))
 	}
-	if inb.UseUDS || inb.Port <= 0 {
-		t.Fatalf("expected domain-bound inbound to use a TCP port, not UDS: %+v", inb)
+	if inb.Port <= 0 {
+		t.Fatalf("expected domain-bound inbound to use a TCP port: %+v", inb)
 	}
 
 	// Create WireGuard inbound & verify secret preservation on update
@@ -292,7 +288,7 @@ func TestDomainsInboundsAndNginxLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create wireguard inbound: %v", err)
 	}
-	if !wgInb.HasWGSecretKey || !wgInb.ExcludeFromSub || wgInb.UseUDS {
+	if !wgInb.HasWGSecretKey || !wgInb.ExcludeFromSub {
 		t.Fatalf("unexpected wireguard inbound defaults: %+v", wgInb)
 	}
 	wgUpdated, err := inbSvc.Update(wgInb.ID, dto.UpsertInboundRequest{
@@ -377,7 +373,7 @@ func TestWireGuardServiceConflictAndExport(t *testing.T) {
 	// Create an enabled inbound on port 51820 to test conflict detection
 	db.Create(&models.Inbound{
 		ID: "inb-1", Tag: "conflict-in", Protocol: models.ProtocolVLESS,
-		Transport: models.TransportWS, Port: 51820, UseUDS: false, Enabled: true,
+		Transport: models.TransportWS, Port: 51820, Enabled: true,
 	})
 
 	sysSvc := service.NewSystemService(db, cfg, nil)
@@ -630,7 +626,7 @@ func TestXrayConfigPreviewRedaction(t *testing.T) {
 	}
 	if err := db.Create(&models.Inbound{
 		ID: "inb-vless", Tag: "vless-in", Protocol: models.ProtocolVLESS,
-		Transport: models.TransportWS, Port: 10001, UseUDS: false,
+		Transport: models.TransportWS, Port: 10001,
 		Enabled: true,
 	}).Error; err != nil {
 		t.Fatal(err)
@@ -638,7 +634,7 @@ func TestXrayConfigPreviewRedaction(t *testing.T) {
 	const wgSecret = "WGSECRET-PRIVATE-KEY-DO-NOT-LEAK"
 	if err := db.Create(&models.Inbound{
 		ID: "inb-wg", Tag: "wg-in", Protocol: models.ProtocolWireGuard,
-		Port: 51820, UseUDS: false, WGSecretKey: wgSecret,
+		Port: 51820, WGSecretKey: wgSecret,
 		Enabled: true,
 	}).Error; err != nil {
 		t.Fatal(err)

@@ -31,7 +31,6 @@ type ConfigGenerator struct {
 	reloadCmd        string
 	testCmd          string
 	db               *gorm.DB
-	socketDir        string
 	panelListen      string
 	speedtestFileDir string
 }
@@ -43,7 +42,6 @@ func NewGenerator(configDir, streamDir string) *ConfigGenerator {
 		streamDir:        streamDir,
 		reloadCmd:        "systemctl reload nginx",
 		testCmd:          "nginx -t",
-		socketDir:        "/dev/shm",
 		panelListen:      "127.0.0.1:8082",
 		speedtestFileDir: "/var/www/speedtest",
 	}
@@ -79,12 +77,6 @@ func (g *ConfigGenerator) SetReloadCmd(cmd string) {
 // SetTestCmd overrides the Nginx config syntax verification command (default "nginx -t").
 func (g *ConfigGenerator) SetTestCmd(cmd string) {
 	g.testCmd = strings.TrimSpace(cmd)
-}
-
-func (g *ConfigGenerator) SetSocketDir(dir string) {
-	if dir != "" {
-		g.socketDir = dir
-	}
 }
 
 func (g *ConfigGenerator) SetPanelListen(addr string) {
@@ -370,9 +362,8 @@ func validStreamDomain(domain string) bool {
 //
 //   - Each inbound domain maps by SNI to its xray TCP loopback port
 //     (127.0.0.1:<port>). Xray terminates TLS itself for that domain, so
-//     there is no Nginx http server block for node domains anymore. UDS
-//     inbounds and inbounds without a usable TCP port are skipped with a
-//     warning: the stream server cannot route to a Unix socket via a map.
+//     there is no Nginx http server block for node domains anymore.
+//     Inbounds without a usable TCP port are skipped with a warning.
 //   - Each httpDomain (panel / subscription / API / speedtest) maps to the
 //     internal http listener (127.0.0.1:8443), which terminates TLS for it.
 //   - A domain that maps to two different upstreams is a hard error
@@ -417,7 +408,7 @@ func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDo
 			continue
 		}
 		if inb.Port <= 0 {
-			applogger.Warn("skipping stream route for inbound %s (%s): no TCP port, UDS inbounds cannot be SNI-routed; set a TCP port", inb.Tag, domain)
+			applogger.Warn("skipping stream route for inbound %s (%s): no TCP port; set a TCP port", inb.Tag, domain)
 			continue
 		}
 		if err := add(domain, fmt.Sprintf("127.0.0.1:%d", inb.Port)); err != nil {

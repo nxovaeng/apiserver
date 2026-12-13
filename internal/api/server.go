@@ -50,7 +50,6 @@ func NewServer(cfg *config.Config, db *gorm.DB, version string) *Server {
 
 	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir)
 	nginxGen.SetDB(db)
-	nginxGen.SetSocketDir(cfg.Xray.SocketDir)
 	nginxGen.SetPanelListen(cfg.Server.Listen)
 	if cfg.Nginx.ReloadCmd != "" {
 		nginxGen.SetReloadCmd(cfg.Nginx.ReloadCmd)
@@ -218,8 +217,6 @@ func (s *Server) setupRoutes() {
 		// Domains & Certificates
 		apiV1.GET("/domains", s.v1Handler.ListDomains)
 		apiV1.POST("/domains", s.v1Handler.CreateDomain)
-		apiV1.GET("/domains/scan-certs", s.v1Handler.ScanCerts)
-		apiV1.POST("/domains/scan-import", s.v1Handler.ScanImportCerts)
 		apiV1.POST("/domains/import-cert", s.v1Handler.ImportSingleCert)
 		apiV1.POST("/domains/upload-cert", s.v1Handler.UploadDomainCert)
 		apiV1.POST("/domains/issue-cert", s.v1Handler.IssueDomainCert)

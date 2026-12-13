@@ -487,14 +487,8 @@ func (s *SystemService) GenerateXrayConfig() (*xray.Config, []byte, error) {
 	}
 
 	apiPort := config.DefaultAPIPort
-	socketDir := "/dev/shm"
-	if s.cfg != nil {
-		if s.cfg.Xray.APIPort > 0 {
-			apiPort = s.cfg.Xray.APIPort
-		}
-		if s.cfg.Xray.SocketDir != "" {
-			socketDir = s.cfg.Xray.SocketDir
-		}
+	if s.cfg != nil && s.cfg.Xray.APIPort > 0 {
+		apiPort = s.cfg.Xray.APIPort
 	}
 
 	gen := xray.NewGenerator().
@@ -503,7 +497,6 @@ func (s *SystemService) GenerateXrayConfig() (*xray.Config, []byte, error) {
 		SetOutbounds(outbounds).
 		SetRoutingRules(rules).
 		SetAPIPort(apiPort).
-		SetSocketDir(socketDir).
 		SetLogLevel(models.GetXrayLogLevel(s.db)).
 		SetEnableTrafficStats(models.GetEnableTrafficStats(s.db)).
 		SetEnableSniffing(models.GetEnableSniffing(s.db)).
