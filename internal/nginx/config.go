@@ -41,6 +41,9 @@ type ConfigGenerator struct {
 	// streamIncludeTestFunc overrides `nginx -t -c <tempfile>`
 	// validation for the managed stream include apply (tests).
 	streamIncludeTestFunc func(path string) error
+	// lastStreamWarnings holds manual/auto route merge warnings from
+	// the most recent GenerateStreamConfig (see stream_manual.go).
+	lastStreamWarnings []string
 }
 
 // NewGenerator creates a new Nginx config generator. mainConfig is
@@ -534,8 +537,12 @@ func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDo
 
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Domain < routes[j].Domain })
 
+	// Preserve manual map entries outside the managed marker block;
+	// on a domain conflict the manual entry wins (see stream_manual.go).
+	manualLines, routes := g.mergeManualStreamRoutes(routes)
+
 	var buf bytes.Buffer
-	if err := streamConfigTmpl.Execute(&buf, streamTmplData{Routes: routes}); err != nil {
+	if err := streamConfigTmpl.Execute(&buf, streamTmplData{Routes: routes, ManualLines: manualLines}); err != nil {
 		return fmt.Errorf("failed to execute stream template: %w", err)
 	}
 

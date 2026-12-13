@@ -473,6 +473,7 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 	if err := nginxGen.SyncStreamConfig(); err != nil {
 		return info, NewSystemCommandError("生成 Nginx stream 配置失败: "+err.Error(), err)
 	}
+	info.Warnings = append(info.Warnings, nginxGen.LastStreamWarnings()...)
 	// Drop the old per-domain http 443 files for node inbounds; a leftover
 	// http server on 443 would conflict with the stream listener.
 	keepDomains := make([]string, 0, len(standalone))

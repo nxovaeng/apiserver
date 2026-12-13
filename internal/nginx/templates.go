@@ -22,6 +22,9 @@ type streamRouteData struct {
 
 type streamTmplData struct {
 	Routes []streamRouteData
+	// ManualLines are map entries outside the managed marker block,
+	// preserved verbatim across regenerations (see stream_manual.go).
+	ManualLines string
 }
 
 type subTmplData struct {
@@ -92,10 +95,17 @@ const streamConfigTmplStr = `# Managed by Xray Panel: L4 SNI passthrough (stream
 # Node domains go straight to xray (TLS terminated by xray itself);
 # panel / subscription / API / speedtest domains go to the internal
 # Nginx http listener on 127.0.0.1:8443.
+# Manual map entries OUTSIDE the managed marker block below are kept
+# verbatim on regeneration; entries INSIDE the markers are generated
+# from the panel, do not edit them. The server block is fully managed:
+# for your own stream server, add a separate file in stream.d instead
+# (the include glob picks it up).
 map $ssl_preread_server_name $stream_upstream {
     hostnames;
+{{.ManualLines}}    # BEGIN xray-panel managed routes
 {{range .Routes}}    {{.Domain}} {{.Upstream}};
-{{end}}}
+{{end}}    # END xray-panel managed routes
+}
 
 server {
     listen 443;
