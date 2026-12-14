@@ -970,3 +970,30 @@ func ExtractManagedLocations(content string) string {
 	}
 	return ""
 }
+
+// ManualLocationPrefixes returns, per http-front aggregated file,
+// the manual location prefixes outside the managed markers. The
+// front-mode precheck warns these are lost when switching back to
+// stream (stream files have nowhere to keep http locations).
+func (g *ConfigGenerator) ManualLocationPrefixes() map[string][]string {
+	out := map[string][]string{}
+	for _, path := range g.ManagedConfDFiles() {
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), HTTPFrontMarker) {
+			continue
+		}
+		manual := extractManualSegment(string(data))
+		if strings.TrimSpace(manual) == "" {
+			continue
+		}
+		var prefixes []string
+		for _, e := range manualLocationEntries(manual) {
+			prefixes = append(prefixes, e.Prefix)
+		}
+		if len(prefixes) == 0 {
+			prefixes = []string{"(手动段)"}
+		}
+		out[path] = prefixes
+	}
+	return out
+}

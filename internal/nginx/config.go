@@ -41,6 +41,9 @@ type ConfigGenerator struct {
 	// streamIncludeTestFunc overrides `nginx -t -c <tempfile>`
 	// validation for the managed stream include apply (tests).
 	streamIncludeTestFunc func(path string) error
+	// nginxVersion overrides `nginx -V` output for module detection
+	// in tests. Nil means run the real command.
+	nginxVersion func() ([]byte, error)
 	// lastStreamWarnings holds manual/auto route merge warnings from
 	// the most recent GenerateStreamConfig (see stream_manual.go).
 	lastStreamWarnings []string
@@ -457,6 +460,43 @@ func (g *ConfigGenerator) ValidateStreamDir() error {
 	return nil
 }
 
+// StreamDirProblem is the read-only stream_dir check used by
+// precheck/plan assembly: it reports why the stream file could not
+// be written without creating directories or probe files.
+func (g *ConfigGenerator) StreamDirProblem() string {
+	dir := strings.TrimSpace(g.streamDir)
+	if dir == "" {
+		return "nginx stream_dir 未配置：请在 apiserver 配置中设置 nginx.stream_dir（默认 /etc/nginx/stream.d），并在主 nginx.conf 顶层加入 stream { include /etc/nginx/stream.d/*.conf; }（或在桌面端「预览并修复 nginx.conf」）"
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		// MkdirAll can create intermediate directories too; only
+		// the nearest existing ancestor must be a writable dir.
+		ancestor := filepath.Dir(dir)
+		for {
+			pinfo, perr := os.Stat(ancestor)
+			if perr == nil {
+				if !pinfo.IsDir() || pinfo.Mode().Perm()&0200 == 0 {
+					return fmt.Sprintf("nginx stream_dir %s 不存在且父目录不可写，无法创建", dir)
+				}
+				return ""
+			}
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
+				return fmt.Sprintf("nginx stream_dir %s 不存在且父目录不可写，无法创建", dir)
+			}
+			ancestor = parent
+		}
+	}
+	if !info.IsDir() {
+		return fmt.Sprintf("nginx stream_dir %s 不是目录", dir)
+	}
+	if info.Mode().Perm()&0200 == 0 {
+		return fmt.Sprintf("nginx stream_dir %s 不可写", dir)
+	}
+	return ""
+}
+
 // StreamIncludeWarning reports whether nginx actually loads the
 // managed stream file. Writing the file is not enough: without
 // `stream { include <stream_dir>/*.conf; }` at the top level of the
@@ -475,6 +515,9 @@ func (g *ConfigGenerator) ValidateStreamDir() error {
 // main config in a temp dir is still honoured because it was
 // explicitly injected.
 func (g *ConfigGenerator) StreamIncludeWarning() string {
+	if g.frontMode() == models.FrontModeHTTP {
+		return ""
+	}
 	fixHint := "请在桌面端「预览并修复 nginx.conf」预览并修复，或手动在主 nginx.conf 顶层加入 stream { include " + strings.TrimSpace(g.streamDir) + "/*.conf; } 后 reload nginx"
 	a := g.analyzeStreamInclude()
 	switch a.status {

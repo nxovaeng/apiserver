@@ -178,3 +178,33 @@ func braceDelta(line string) int {
 	}
 	return delta
 }
+
+// ManualStreamEntries returns the manual map entry lines (outside
+// the managed markers) in the current stream file, for the
+// front-mode precheck: switching to http keeps them in the file but
+// no stream server references the map any more.
+func (g *ConfigGenerator) ManualStreamEntries() []string {
+	data, err := os.ReadFile(g.StreamConfigPath())
+	if err != nil {
+		return nil
+	}
+	body := extractStreamMapBody(string(data))
+	if body == nil {
+		return nil
+	}
+	var entries []string
+	inManaged := false
+	for _, line := range body {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.Contains(trimmed, managedRoutesBegin):
+			inManaged = true
+		case strings.Contains(trimmed, managedRoutesEnd):
+			inManaged = false
+		case inManaged, trimmed == "", trimmed == "hostnames;", strings.HasPrefix(trimmed, "#"):
+		default:
+			entries = append(entries, trimmed)
+		}
+	}
+	return entries
+}

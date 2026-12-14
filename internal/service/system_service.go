@@ -183,33 +183,51 @@ func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.Sett
 			return nil, NewValidationError("无效的 front_mode，允许值: stream, http")
 		}
 		frontModeTarget = mode
-		frontModeChanged = mode != models.GetFrontMode(s.db)
-		updates["front_mode"] = string(mode)
+		// A mode differing from either the configured or the applied
+		// mode runs the transactional switch; front_mode itself is
+		// written by the switch, never ahead of nginx/xray.
+		frontModeChanged = mode != models.GetFrontMode(s.db) || mode != GetAppliedFrontMode(s.db)
 	}
-	_ = frontModeTarget
 
+	// Other updates land first so the switch plan reflects the
+	// prospective settings in the same request; they roll back if
+	// the switch does not apply.
+	var updatesSnap map[string]settingSnapshotEntry
+	if frontModeChanged {
+		keys := make([]string, 0, len(updates))
+		for key := range updates {
+			keys = append(keys, key)
+		}
+		updatesSnap = snapshotSettings(s.db, keys)
+	}
 	for key, val := range updates {
-		var setting models.Setting
-		if err := s.db.Where("key = ?", key).First(&setting).Error; err == nil {
-			setting.Value = val
-			if err := s.db.Save(&setting).Error; err != nil {
-				return nil, NewInternalError("Failed to update setting "+key, err)
-			}
-		} else {
-			if err := s.db.Create(&models.Setting{Key: key, Value: val}).Error; err != nil {
-				return nil, NewInternalError("Failed to create setting "+key, err)
+		if err := upsertSettingKV(s.db, key, val); err != nil {
+			return nil, NewInternalError("Failed to update setting "+key, err)
+		}
+	}
+
+	if frontModeChanged {
+		switchResp, err := s.SwitchFrontMode(string(frontModeTarget))
+		if err != nil {
+			_ = restoreSettings(s.db, updatesSnap)
+			return nil, err
+		}
+		if !switchResp.Applied {
+			_ = restoreSettings(s.db, updatesSnap)
+			return nil, &AppError{
+				HTTPStatus: 400,
+				Code:       dto.ErrValidation,
+				Message:    "front_mode 切换未生效: " + switchResp.Message,
+				Details:    map[string]interface{}{"front_mode_switch": switchResp},
 			}
 		}
+		return s.GetSettings()
 	}
 
 	nginxNeedsSync := req.SubNginxEnabled != nil || req.APINginxEnabled != nil ||
 		((req.SubDomain != nil || req.SubPath != nil) && models.GetSubNginxEnabled(s.db)) ||
 		(req.APIDomain != nil && models.GetAPINginxEnabled(s.db))
-	// A front_mode change is not synced here: nginx and xray must
-	// switch together, which Apply (dirty via applied front mode)
-	// performs. Syncing nginx alone would proxy to inbounds still
-	// running the old mode's TLS shape.
-	if s.nginxGen != nil && nginxNeedsSync && !frontModeChanged {
+	if s.nginxGen != nil && nginxNeedsSync {
 		if _, err := syncManagedNginx(s.db, s.nginxGen, true, ""); err != nil {
 			applogger.Warn("Failed to sync endpoint Nginx after settings update: %v", err)
 		}
@@ -704,6 +722,37 @@ func (s *SystemService) validateXrayConfigJSON(binaryPath string, configJSON []b
 // There is no hot reload: every real change restarts Xray.
 func (s *SystemService) ApplyXrayConfig(req ...dto.XrayApplyRequest) (*dto.XrayApplyResponse, error) {
 	force := len(req) > 0 && req[0].Force
+	// Configured mode ahead of the applied mode (e.g. front_mode
+	// edited directly in the DB): Apply performs the transactional
+	// switch instead of writing an xray config whose TLS shape
+	// disagrees with the live nginx front.
+	if configured := models.GetFrontMode(s.db); configured != GetAppliedFrontMode(s.db) {
+		switchResp, err := s.SwitchFrontMode(string(configured))
+		if err != nil {
+			return nil, err
+		}
+		if !switchResp.Applied {
+			return nil, &AppError{
+				HTTPStatus: 400,
+				Code:       dto.ErrValidation,
+				Message:    "front_mode 切换未生效: " + switchResp.Message,
+				Details:    map[string]interface{}{"front_mode_switch": switchResp},
+			}
+		}
+		_, configJSON, err := s.GenerateXrayConfig()
+		configLen := 0
+		if err == nil {
+			configLen = len(configJSON)
+		}
+		return &dto.XrayApplyResponse{
+			Applied:   true,
+			Method:    "front_mode_switch",
+			ConfigLen: configLen,
+			Changed:   true,
+			Warnings:  switchResp.Warnings,
+			Message:   switchResp.Message,
+		}, nil
+	}
 	_, configJSON, err := s.GenerateXrayConfig()
 	if err != nil {
 		return nil, err

@@ -946,6 +946,48 @@ func (h *Handler) ApplyNginxStreamInclude(c *gin.Context) {
 	respondOK(c, res)
 }
 
+// GetFrontMode handles GET /api/v1/nginx/front-mode: configured and
+// applied mode plus the precheck for switching to the other mode.
+func (h *Handler) GetFrontMode(c *gin.Context) {
+	res, err := h.System.GetFrontModeStatus()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// PrecheckFrontMode handles GET /api/v1/nginx/front-mode/precheck?target=http|stream.
+func (h *Handler) PrecheckFrontMode(c *gin.Context) {
+	target := c.Query("target")
+	if target == "" {
+		target = c.Query("front_mode")
+	}
+	res, err := h.System.PrecheckFrontMode(target)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// SwitchFrontMode handles POST /api/v1/nginx/front-mode/switch.
+// 写操作会被审计中间件记录。预检/校验失败不改动现网，事务中途失败
+// 回滚，结果（含预览报告）在响应体中返回，HTTP 仍为 200。
+func (h *Handler) SwitchFrontMode(c *gin.Context) {
+	var req dto.FrontModeSwitchRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondServiceError(c, service.NewValidationError("front_mode 必填，允许值: stream, http"))
+		return
+	}
+	res, err := h.System.SwitchFrontMode(req.FrontMode)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
 // GetCFTunnelStatus handles GET /api/v1/tunnels/cf/status.
 func (h *Handler) GetCFTunnelStatus(c *gin.Context) {
 	respondOK(c, h.Tunnels.GetStatus(c.Request.Context()))

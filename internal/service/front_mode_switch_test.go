@@ -1,0 +1,541 @@
+package service
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gorm.io/gorm"
+
+	"xray-panel-server/internal/config"
+	"xray-panel-server/internal/database"
+	"xray-panel-server/internal/dto"
+	"xray-panel-server/internal/models"
+	"xray-panel-server/internal/nginx"
+)
+
+const fakeNginxVersion = "nginx version: nginx/1.27.0\nconfigure arguments: --with-stream --with-stream_ssl_preread_module --with-http_v2_module --with-http_grpc_module"
+
+// setupSwitchEnv builds a stream-mode live state: seeded DB, one
+// domain-bound xhttp inbound with certificate files, managed stream
+// file synced, xray config on disk, mocked nginx/xray restarts.
+func setupSwitchEnv(t *testing.T) (*SystemService, *gorm.DB, *config.Config, string, *nginx.ConfigGenerator) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	db, err := database.Init(filepath.Join(tmpDir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmpDir, "panel.db")
+	cfg.Nginx.ConfigDir = filepath.Join(tmpDir, "nginx", "conf.d")
+	cfg.Nginx.StreamDir = filepath.Join(tmpDir, "nginx", "stream.d")
+	cfg.Nginx.MainConfig = filepath.Join(tmpDir, "nginx", "nginx.conf")
+	cfg.Nginx.CertDir = filepath.Join(tmpDir, "acme")
+	cfg.Nginx.ReloadCmd = "true"
+	cfg.Nginx.TestCmd = "true"
+	cfg.Xray.ConfigPath = filepath.Join(tmpDir, "xray", "config.json")
+	cfg.Xray.TestConfigDir = filepath.Join(tmpDir, "xray-test")
+	cfg.Xray.AssetsPath = filepath.Join(tmpDir, "xray-assets")
+	cfg.Xray.BinaryPath = "/bin/true"
+	if _, err := database.Seed(db, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	certPath := filepath.Join(tmpDir, "node.crt")
+	keyPath := filepath.Join(tmpDir, "node.key")
+	if err := os.WriteFile(certPath, []byte("cert"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("key"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dom := models.Domain{
+		Domain: "node.example.com", Type: models.DomainTypeDirect,
+		CertPath: certPath, KeyPath: keyPath, Enabled: true,
+	}
+	if err := db.Create(&dom).Error; err != nil {
+		t.Fatal(err)
+	}
+	inb := models.Inbound{
+		ID: "in-xhttp", Tag: "xhttp-in", Protocol: models.ProtocolVLESS,
+		Transport: models.TransportXHTTP, Path: "/x/abc123", Port: 18443,
+		DomainID: dom.ID, ActualDomain: "node.example.com", Enabled: true,
+	}
+	if err := db.Create(&inb).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(cfg.Nginx.MainConfig), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mainConf := "events {}\nhttp {\n    include " + filepath.Join(cfg.Nginx.ConfigDir, "*.conf") + ";\n}\n" +
+		"stream {\n    include " + filepath.Join(cfg.Nginx.StreamDir, "*.conf") + ";\n}\n"
+	if err := os.WriteFile(cfg.Nginx.MainConfig, []byte(mainConf), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(cfg.Nginx.ConfigDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	nginxGen := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
+	nginxGen.SetDB(db)
+	nginxGen.SetReloadCmd("true")
+	nginxGen.SetTestCmd("true")
+	nginxGen.SetPanelListen("127.0.0.1:8082")
+	nginxGen.SetNginxVersionFunc(func() ([]byte, error) { return []byte(fakeNginxVersion), nil })
+
+	oldRestart := restartXrayService
+	restartXrayService = func() error { return nil }
+	t.Cleanup(func() { restartXrayService = oldRestart })
+
+	svc := NewSystemService(db, cfg, nginxGen)
+	if _, err := syncManagedNginx(db, nginxGen, false, ""); err != nil {
+		t.Fatalf("initial stream sync: %v", err)
+	}
+	_, configJSON, err := svc.generateXrayConfigForMode(models.FrontModeStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.Xray.ConfigPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Xray.ConfigPath, configJSON, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAppliedFrontMode(db, models.FrontModeStream); err != nil {
+		t.Fatal(err)
+	}
+	return svc, db, cfg, tmpDir, nginxGen
+}
+
+func checkByKey(t *testing.T, report *dto.FrontModePrecheckReport, key string) dto.FrontModeCheck {
+	t.Helper()
+	for _, check := range report.Checks {
+		if check.Key == key {
+			return check
+		}
+	}
+	t.Fatalf("precheck missing check %q: %+v", key, report.Checks)
+	return dto.FrontModeCheck{}
+}
+
+func TestFrontModePrecheckOK(t *testing.T) {
+	svc, _, cfg, _, _ := setupSwitchEnv(t)
+	report, err := svc.PrecheckFrontMode("http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.OK || report.AlreadyInMode || report.CurrentMode != "stream" || report.TargetMode != "http" {
+		t.Fatalf("unexpected report: %+v errors=%v", report, report.Errors)
+	}
+	for _, key := range []string{"certificates", "location_prefix_conflicts", "same_domain",
+		"manual_http_443", "stream_manual_entries", "listen_443_conflicts", "nginx_module",
+		"nginx_config_test", "nginx_plan", "xray_config"} {
+		checkByKey(t, report, key)
+	}
+	if check := checkByKey(t, report, "nginx_module"); check.Status != "ok" {
+		t.Fatalf("nginx_module = %+v", check)
+	}
+	aggPath := filepath.Join(cfg.Nginx.ConfigDir, "node.example.com.conf")
+	found := false
+	for _, p := range append(append([]string{}, report.Files.Create...), report.Files.Update...) {
+		if p == aggPath {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("files preview missing aggregated create %s: %+v", aggPath, report.Files)
+	}
+	if len(report.Domains) != 1 || report.Domains[0].Domain != "node.example.com" ||
+		len(report.Domains[0].Locations) != 1 || report.Domains[0].Locations[0].Prefix != "/x/abc123/" {
+		t.Fatalf("domain preview: %+v", report.Domains)
+	}
+	// Precheck changes nothing.
+	if _, err := os.Stat(aggPath); !os.IsNotExist(err) {
+		t.Fatalf("precheck must not write aggregated file, stat err=%v", err)
+	}
+	if _, err := svc.PrecheckFrontMode("bogus"); err == nil {
+		t.Fatal("invalid target must be rejected")
+	}
+}
+
+func TestFrontModePrecheckBlockers(t *testing.T) {
+	t.Run("missing certificate", func(t *testing.T) {
+		svc, db, _, _, _ := setupSwitchEnv(t)
+		if err := db.Model(&models.Domain{}).Where("1 = 1").Updates(map[string]interface{}{
+			"cert_path": "", "key_path": "",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.OK || checkByKey(t, report, "certificates").Status != "error" {
+			t.Fatalf("missing cert must block: %+v", report.Errors)
+		}
+	})
+
+	t.Run("path prefix conflict", func(t *testing.T) {
+		svc, db, _, _, _ := setupSwitchEnv(t)
+		var dom models.Domain
+		if err := db.First(&dom).Error; err != nil {
+			t.Fatal(err)
+		}
+		conflict := models.Inbound{
+			ID: "in-grpc", Tag: "grpc-in", Protocol: models.ProtocolVLESS,
+			Transport: models.TransportGRPC, ServiceName: "x", Port: 18444,
+			DomainID: dom.ID, ActualDomain: "node.example.com", Enabled: true,
+		}
+		if err := db.Create(&conflict).Error; err != nil {
+			t.Fatal(err)
+		}
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.OK || checkByKey(t, report, "location_prefix_conflicts").Status != "error" {
+			t.Fatalf("prefix conflict must block http: %+v", report.Errors)
+		}
+	})
+
+	t.Run("manual same-domain 443", func(t *testing.T) {
+		svc, _, cfg, _, _ := setupSwitchEnv(t)
+		manual := "server {\n    listen 443 ssl;\n    server_name node.example.com;\n}\n"
+		if err := os.WriteFile(filepath.Join(cfg.Nginx.ConfigDir, "manual.conf"), []byte(manual), 0644); err != nil {
+			t.Fatal(err)
+		}
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.OK || checkByKey(t, report, "manual_http_443").Status != "error" {
+			t.Fatalf("manual same-domain 443 must block: %+v", report.Errors)
+		}
+	})
+
+	t.Run("grpc module missing", func(t *testing.T) {
+		svc, _, _, _, nginxGen := setupSwitchEnv(t)
+		nginxGen.SetNginxVersionFunc(func() ([]byte, error) {
+			return []byte("nginx version: nginx/1.27.0\nconfigure arguments: --with-stream --with-stream_ssl_preread_module --with-http_v2_module"), nil
+		})
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.OK || checkByKey(t, report, "nginx_module").Status != "error" {
+			t.Fatalf("missing grpc module must block: %+v", report.Errors)
+		}
+	})
+
+	t.Run("manual http 443 blocks stream target", func(t *testing.T) {
+		svc, _, cfg, _, _ := setupSwitchEnv(t)
+		manual := "server {\n    listen 443 ssl;\n    server_name other.example.com;\n}\n"
+		if err := os.WriteFile(filepath.Join(cfg.Nginx.ConfigDir, "other.conf"), []byte(manual), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Http target: manual http 443 coexists.
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check := checkByKey(t, report, "listen_443_conflicts"); check.Status != "ok" {
+			t.Fatalf("http target must tolerate manual http 443: %+v", check)
+		}
+		// Stream target: same file is a 443 conflict (inverted rule).
+		report, err = svc.PrecheckFrontMode("stream")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.OK || checkByKey(t, report, "listen_443_conflicts").Status != "error" {
+			t.Fatalf("stream target must flag manual http 443: %+v", report.Errors)
+		}
+	})
+}
+
+func TestFrontModeSwitchStreamToHTTPAndBack(t *testing.T) {
+	svc, db, cfg, tmpDir, nginxGen := setupSwitchEnv(t)
+	// Manual stream map entry outside the markers.
+	streamPath := filepath.Join(cfg.Nginx.StreamDir, nginx.StreamConfigFileName)
+	raw, err := os.ReadFile(streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = []byte(strings.Replace(string(raw), "# BEGIN xray-panel managed routes",
+		"    manual.example.com 127.0.0.1:19090;\n    # BEGIN xray-panel managed routes", 1))
+	if err := os.WriteFile(streamPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Nginx restart recorder: reload cmd script, Restart swaps in restart.
+	logPath := filepath.Join(tmpDir, "nginx-calls.log")
+	scriptPath := filepath.Join(tmpDir, "fake-nginx-ctl.sh")
+	script := "#!/bin/sh\necho \"$@\" >> " + logPath + "\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	nginxGen.SetReloadCmd(scriptPath + " reload nginx")
+	xrayRestarts := 0
+	restartXrayService = func() error { xrayRestarts++; return nil }
+
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Applied || resp.RolledBack || resp.FrontMode != "http" || !resp.NginxRestarted || !resp.XrayRestarted {
+		t.Fatalf("switch resp: %+v", resp)
+	}
+	if resp.Preview == nil || !resp.Preview.OK {
+		t.Fatalf("switch must carry preview: %+v", resp.Preview)
+	}
+	if models.GetFrontMode(db) != models.FrontModeHTTP || GetAppliedFrontMode(db) != models.FrontModeHTTP {
+		t.Fatal("front_mode/applied mode must be http after switch")
+	}
+	aggRaw, err := os.ReadFile(filepath.Join(cfg.Nginx.ConfigDir, "node.example.com.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(aggRaw), "grpc_pass grpc://127.0.0.1:18443;") ||
+		!strings.Contains(string(aggRaw), "listen 443 ssl;") {
+		t.Fatalf("aggregated config:\n%s", aggRaw)
+	}
+	streamRaw, err := os.ReadFile(streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(streamRaw), "listen 443") {
+		t.Fatalf("stream server must be removed in http mode:\n%s", streamRaw)
+	}
+	if !strings.Contains(string(streamRaw), "manual.example.com 127.0.0.1:19090;") {
+		t.Fatalf("manual stream entry must be preserved:\n%s", streamRaw)
+	}
+	warned := false
+	for _, w := range resp.Warnings {
+		if strings.Contains(w, "手动") && strings.Contains(w, "stream") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("manual stream entry warning missing: %v", resp.Warnings)
+	}
+	xrayRaw, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(xrayRaw), "tlsSettings") || !strings.Contains(string(xrayRaw), `"security": "none"`) {
+		t.Fatalf("http xray config must be plaintext:\n%s", xrayRaw)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil || !strings.Contains(string(calls), "restart nginx") {
+		t.Fatalf("nginx must be restarted (not reloaded): %q err=%v", calls, err)
+	}
+	if xrayRestarts != 1 {
+		t.Fatalf("xray restarts = %d, want 1", xrayRestarts)
+	}
+
+	// Already in mode: no-op.
+	resp, err = svc.SwitchFrontMode("http")
+	if err != nil || resp.Applied || resp.RolledBack {
+		t.Fatalf("already-in-mode switch must no-op: %+v err=%v", resp, err)
+	}
+
+	// Manual location outside markers: lost on switch back, warned.
+	aggPath := filepath.Join(cfg.Nginx.ConfigDir, "node.example.com.conf")
+	aggRaw, err = os.ReadFile(aggPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualLoc := "    location /blog/ {\n        proxy_pass http://127.0.0.1:18080;\n    }\n"
+	aggRaw = []byte(strings.Replace(string(aggRaw), "# END xray-panel managed locations",
+		"# END xray-panel managed locations\n"+manualLoc, 1))
+	if err := os.WriteFile(aggPath, aggRaw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := svc.PrecheckFrontMode("stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check := checkByKey(t, report, "manual_location_loss"); check.Status != "warning" {
+		t.Fatalf("manual location loss must warn: %+v", check)
+	}
+
+	resp, err = svc.SwitchFrontMode("stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Applied || resp.FrontMode != "stream" {
+		t.Fatalf("switch back resp: %+v", resp)
+	}
+	streamRaw, err = os.ReadFile(streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(streamRaw), "listen 443") ||
+		!strings.Contains(string(streamRaw), "manual.example.com 127.0.0.1:19090;") {
+		t.Fatalf("stream config after switch back:\n%s", streamRaw)
+	}
+	if _, err := os.Stat(aggPath); !os.IsNotExist(err) {
+		t.Fatalf("aggregated file must be removed in stream mode, stat err=%v", err)
+	}
+	xrayRaw, err = os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(xrayRaw), "tlsSettings") {
+		t.Fatalf("stream xray config must terminate TLS again:\n%s", xrayRaw)
+	}
+	if models.GetFrontMode(db) != models.FrontModeStream || GetAppliedFrontMode(db) != models.FrontModeStream {
+		t.Fatal("front_mode/applied mode must be stream after switch back")
+	}
+}
+
+func TestFrontModeSwitchRollbackNginxRestartFailure(t *testing.T) {
+	svc, db, cfg, tmpDir, nginxGen := setupSwitchEnv(t)
+	streamPath := filepath.Join(cfg.Nginx.StreamDir, nginx.StreamConfigFileName)
+	beforeStream, err := os.ReadFile(streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeXray, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restart fails once (the switch), succeeds on rollback restart.
+	marker := filepath.Join(tmpDir, "restart-failed-once")
+	scriptPath := filepath.Join(tmpDir, "fake-nginx-ctl.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = restart ] && [ ! -f " + marker + " ]; then touch " + marker + "; exit 1; fi\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	nginxGen.SetReloadCmd(scriptPath + " reload nginx")
+
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Applied || !resp.RolledBack || resp.FrontMode != "stream" {
+		t.Fatalf("resp: %+v", resp)
+	}
+	if models.GetFrontMode(db) != models.FrontModeStream || GetAppliedFrontMode(db) != models.FrontModeStream {
+		t.Fatal("front_mode must roll back to stream")
+	}
+	afterStream, err := os.ReadFile(streamPath)
+	if err != nil || string(afterStream) != string(beforeStream) {
+		t.Fatalf("stream file must be restored byte-identical:\n%s", afterStream)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Nginx.ConfigDir, "node.example.com.conf")); !os.IsNotExist(err) {
+		t.Fatalf("aggregated file created by failed switch must be removed, stat err=%v", err)
+	}
+	afterXray, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil || string(afterXray) != string(beforeXray) {
+		t.Fatal("xray config must be restored")
+	}
+}
+
+func TestFrontModeSwitchRollbackXrayRestartFailure(t *testing.T) {
+	svc, db, cfg, _, _ := setupSwitchEnv(t)
+	beforeXray, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	restartXrayService = func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("xray restart boom")
+		}
+		return nil
+	}
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Applied || !resp.RolledBack || resp.FrontMode != "stream" {
+		t.Fatalf("resp: %+v", resp)
+	}
+	if calls != 2 {
+		t.Fatalf("rollback must restart xray with old config, calls=%d", calls)
+	}
+	if models.GetFrontMode(db) != models.FrontModeStream {
+		t.Fatal("front_mode must roll back")
+	}
+	afterXray, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil || string(afterXray) != string(beforeXray) {
+		t.Fatal("xray config must be restored")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Nginx.ConfigDir, "node.example.com.conf")); !os.IsNotExist(err) {
+		t.Fatalf("aggregated file must be removed on rollback, stat err=%v", err)
+	}
+}
+
+func TestFrontModeSwitchStagedNginxTestFailureChangesNothing(t *testing.T) {
+	svc, db, cfg, tmpDir, nginxGen := setupSwitchEnv(t)
+	streamPath := filepath.Join(cfg.Nginx.StreamDir, nginx.StreamConfigFileName)
+	beforeStream, err := os.ReadFile(streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(tmpDir, "fake-nginx-test.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho 'nginx: [emerg] boom' >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	nginxGen.SetTestCmd(scriptPath + " -t")
+
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Applied || resp.RolledBack || !strings.Contains(resp.Message, "nginx -t") {
+		t.Fatalf("resp: %+v", resp)
+	}
+	if models.GetFrontMode(db) != models.FrontModeStream {
+		t.Fatal("front_mode must not change on staged test failure")
+	}
+	afterStream, err := os.ReadFile(streamPath)
+	if err != nil || string(afterStream) != string(beforeStream) {
+		t.Fatal("live stream file must be untouched")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Nginx.ConfigDir, "node.example.com.conf")); !os.IsNotExist(err) {
+		t.Fatalf("aggregated file must not be created, stat err=%v", err)
+	}
+}
+
+func TestUpdateSettingsFrontModeSwitch(t *testing.T) {
+	svc, db, _, _, _ := setupSwitchEnv(t)
+	httpMode := "http"
+	settings, err := svc.UpdateSettings(dto.UpdateSettingsRequest{FrontMode: &httpMode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.FrontMode != "http" || GetAppliedFrontMode(db) != models.FrontModeHTTP {
+		t.Fatalf("settings after switch: %+v applied=%s", settings, GetAppliedFrontMode(db))
+	}
+
+	// Failure rolls back the other settings in the same request.
+	svc2, db2, cfg2, _, _ := setupSwitchEnv(t)
+	manual := "server {\n    listen 443 ssl;\n    server_name node.example.com;\n}\n"
+	if err := os.WriteFile(filepath.Join(cfg2.Nginx.ConfigDir, "manual.conf"), []byte(manual), 0644); err != nil {
+		t.Fatal(err)
+	}
+	title := "Should Not Stick"
+	if _, err := svc2.UpdateSettings(dto.UpdateSettingsRequest{
+		FrontMode: &httpMode, PanelTitle: &title,
+	}); err == nil || !strings.Contains(err.Error(), "front_mode") {
+		t.Fatalf("blocked switch must error, got: %v", err)
+	}
+	settings, err = svc2.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.FrontMode != "stream" || settings.PanelTitle == title {
+		t.Fatalf("failed switch must roll back settings: %+v", settings)
+	}
+	if GetAppliedFrontMode(db2) != models.FrontModeStream {
+		t.Fatal("applied mode must stay stream")
+	}
+}

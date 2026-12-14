@@ -1091,3 +1091,83 @@ type PVPNLoginResponse struct {
 	CaptchaToken            string   `json:"captcha_token,omitempty"`
 	CaptchaMethods          []string `json:"captcha_methods,omitempty"`
 }
+
+// FrontModeCheck is one structured precheck item for a front-mode
+// switch. Status is ok | warning | error; error blocks the switch.
+type FrontModeCheck struct {
+	Key     string   `json:"key"`
+	Status  string   `json:"status"`
+	Message string   `json:"message"`
+	Details []string `json:"details"`
+}
+
+// FrontModeLocationPreview is one location a domain server will
+// serve in the target mode. Kind: xhttp | grpc | ws | subscription |
+// api | panel | speedtest | manual.
+type FrontModeLocationPreview struct {
+	Prefix string `json:"prefix"`
+	Kind   string `json:"kind"`
+	Label  string `json:"label"`
+}
+
+// FrontModeDomainPreview is one domain's target-mode shape.
+type FrontModeDomainPreview struct {
+	Domain          string                     `json:"domain"`
+	CertDomain      string                     `json:"cert_domain"`
+	CertPath        string                     `json:"cert_path"`
+	Locations       []FrontModeLocationPreview `json:"locations"`
+	ManualLocations bool                       `json:"manual_locations"`
+}
+
+// FrontModeFileChanges previews the managed file-set delta.
+type FrontModeFileChanges struct {
+	Create []string `json:"create"`
+	Update []string `json:"update"`
+	Delete []string `json:"delete"`
+}
+
+// FrontModePrecheckReport is the structured migration precheck the
+// frontend renders before a front-mode switch.
+type FrontModePrecheckReport struct {
+	CurrentMode   string                   `json:"current_mode"`
+	AppliedMode   string                   `json:"applied_mode"`
+	TargetMode    string                   `json:"target_mode"`
+	OK            bool                     `json:"ok"`
+	AlreadyInMode bool                     `json:"already_in_mode"`
+	Checks        []FrontModeCheck         `json:"checks"`
+	Warnings      []string                 `json:"warnings"`
+	Errors        []string                 `json:"errors"`
+	Domains       []FrontModeDomainPreview `json:"domains"`
+	Files         FrontModeFileChanges     `json:"files"`
+}
+
+// FrontModeStatusResponse reports the configured/applied front mode
+// plus the precheck for switching to the other mode.
+type FrontModeStatusResponse struct {
+	FrontMode        string                   `json:"front_mode"`
+	AppliedFrontMode string                   `json:"applied_front_mode"`
+	Dirty            bool                     `json:"dirty"`
+	Precheck         *FrontModePrecheckReport `json:"precheck"`
+}
+
+// FrontModeSwitchRequest asks for a transactional mode switch.
+type FrontModeSwitchRequest struct {
+	FrontMode string `json:"front_mode" binding:"required"`
+}
+
+// FrontModeSwitchResponse reports the switch outcome. Preview is
+// the precheck report the switch ran against. Applied=false with
+// RolledBack=true means a step failed and the previous file set,
+// front_mode and xray config were restored.
+type FrontModeSwitchResponse struct {
+	Applied        bool                     `json:"applied"`
+	RolledBack     bool                     `json:"rolled_back"`
+	CurrentMode    string                   `json:"current_mode"`
+	TargetMode     string                   `json:"target_mode"`
+	FrontMode      string                   `json:"front_mode"`
+	NginxRestarted bool                     `json:"nginx_restarted"`
+	XrayRestarted  bool                     `json:"xray_restarted"`
+	Warnings       []string                 `json:"warnings"`
+	Message        string                   `json:"message"`
+	Preview        *FrontModePrecheckReport `json:"preview"`
+}

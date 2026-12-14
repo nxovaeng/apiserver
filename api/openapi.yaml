@@ -1840,6 +1840,67 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/nginx/front-mode:
+    get:
+      tags: [Xray & System]
+      summary: Get configured/applied front mode plus precheck for switching to the other mode
+      operationId: getFrontMode
+      responses:
+        "200":
+          description: Front mode status with structured precheck preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrontModeStatusEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/nginx/front-mode/precheck:
+    get:
+      tags: [Xray & System]
+      summary: Structured migration precheck for a front-mode switch (certificates, path prefix conflicts, manual same-domain 443, nginx grpc/stream modules, 443 conflict rules by target mode, file/domain preview); changes nothing
+      operationId: precheckFrontMode
+      parameters:
+        - name: target
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/FrontMode"
+      responses:
+        "200":
+          description: Precheck report; ok=false lists blocking errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrontModePrecheckEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/nginx/front-mode/switch:
+    post:
+      tags: [Xray & System]
+      summary: Transactional front-mode switch (precheck, staged nginx -t, atomic file-set replace, restart nginx + xray, rollback file set/front_mode/xray config on any failure)
+      operationId: switchFrontMode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FrontModeSwitchRequest"
+      responses:
+        "200":
+          description: Switch outcome with preview report; applied=false covers already-in-mode, precheck refusal, validation failure (nothing changed) and rolled-back failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrontModeSwitchEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/tunnels/cf/status:
     get:
       tags: [Xray & System]
@@ -4322,6 +4383,173 @@ components:
       type: string
       enum: [stream, http]
       description: "Global front-door mode for public 443: stream (default; nginx stream SNI passthrough, xray terminates TLS) or http (nginx http 443 terminates TLS and routes by location, xhttp/grpc via grpc_pass, ws via proxy_pass Upgrade). Changing it via PUT /settings runs the transactional switch; invalid values are rejected."
+
+    FrontModeCheck:
+      type: object
+      properties:
+        key:
+          type: string
+          description: "target_mode | certificates | location_prefix_conflicts | same_domain | manual_http_443 | stream_manual_entries | manual_location_loss | listen_443_conflicts | stream_dir | nginx_module | nginx_config_test | nginx_plan | xray_config"
+        status:
+          type: string
+          enum: [ok, warning, error]
+        message:
+          type: string
+        details:
+          type: array
+          items:
+            type: string
+
+    FrontModeLocationPreview:
+      type: object
+      properties:
+        prefix:
+          type: string
+        kind:
+          type: string
+          enum: [xhttp, grpc, ws, subscription, api, panel, speedtest, manual]
+        label:
+          type: string
+
+    FrontModeDomainPreview:
+      type: object
+      properties:
+        domain:
+          type: string
+        cert_domain:
+          type: string
+        cert_path:
+          type: string
+        locations:
+          type: array
+          items:
+            $ref: "#/components/schemas/FrontModeLocationPreview"
+        manual_locations:
+          type: boolean
+          description: Aggregated file has manual locations outside the managed markers (kept in http mode, lost when switching back to stream)
+
+    FrontModeFileChanges:
+      type: object
+      properties:
+        create:
+          type: array
+          items:
+            type: string
+        update:
+          type: array
+          items:
+            type: string
+        delete:
+          type: array
+          items:
+            type: string
+
+    FrontModePrecheckReport:
+      type: object
+      properties:
+        current_mode:
+          $ref: "#/components/schemas/FrontMode"
+        applied_mode:
+          $ref: "#/components/schemas/FrontMode"
+        target_mode:
+          $ref: "#/components/schemas/FrontMode"
+        ok:
+          type: boolean
+        already_in_mode:
+          type: boolean
+        checks:
+          type: array
+          items:
+            $ref: "#/components/schemas/FrontModeCheck"
+        warnings:
+          type: array
+          items:
+            type: string
+        errors:
+          type: array
+          items:
+            type: string
+        domains:
+          type: array
+          items:
+            $ref: "#/components/schemas/FrontModeDomainPreview"
+        files:
+          $ref: "#/components/schemas/FrontModeFileChanges"
+
+    FrontModeStatusResponse:
+      type: object
+      properties:
+        front_mode:
+          $ref: "#/components/schemas/FrontMode"
+        applied_front_mode:
+          $ref: "#/components/schemas/FrontMode"
+        dirty:
+          type: boolean
+          description: Configured mode differs from applied mode; Apply runs the switch
+        precheck:
+          $ref: "#/components/schemas/FrontModePrecheckReport"
+          description: Precheck for switching to the other mode
+
+    FrontModeSwitchRequest:
+      type: object
+      required: [front_mode]
+      properties:
+        front_mode:
+          $ref: "#/components/schemas/FrontMode"
+
+    FrontModeSwitchResponse:
+      type: object
+      properties:
+        applied:
+          type: boolean
+        rolled_back:
+          type: boolean
+        current_mode:
+          $ref: "#/components/schemas/FrontMode"
+        target_mode:
+          $ref: "#/components/schemas/FrontMode"
+        front_mode:
+          $ref: "#/components/schemas/FrontMode"
+          description: Mode in effect after the call
+        nginx_restarted:
+          type: boolean
+        xray_restarted:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        message:
+          type: string
+        preview:
+          $ref: "#/components/schemas/FrontModePrecheckReport"
+
+    FrontModeStatusEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: "#/components/schemas/FrontModeStatusResponse"
+
+    FrontModePrecheckEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: "#/components/schemas/FrontModePrecheckReport"
+
+    FrontModeSwitchEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: "#/components/schemas/FrontModeSwitchResponse"
 
     SettingsDTO:
       type: object

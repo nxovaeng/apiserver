@@ -84,6 +84,11 @@ func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool,
 	if err != nil {
 		return plan.info, err
 	}
+	if mode == models.FrontModeStream {
+		if err := nginxGen.ValidateStreamDir(); err != nil {
+			return plan.info, NewSystemCommandError(err.Error(), err)
+		}
+	}
 	if err := applyManagedNginxPlan(db, nginxGen, plan); err != nil {
 		return plan.info, err
 	}
@@ -298,11 +303,10 @@ func (plan *managedNginxPlan) buildStream(db *gorm.DB, nginxGen *nginx.ConfigGen
 		}
 	}
 
-	// Stream prerequisite before rendering anything else, so a
-	// missing stream_dir fails before files change (certificate
-	// errors above still report first).
-	if err := nginxGen.ValidateStreamDir(); err != nil {
-		return NewSystemCommandError(err.Error(), err)
+	// Stream prerequisite (read-only here; the sync/switch paths
+	// create and probe the directory before replacing live files).
+	if problem := nginxGen.StreamDirProblem(); problem != "" {
+		return NewSystemCommandError(problem, nil)
 	}
 
 	desiredPaths := map[string]bool{}
@@ -710,44 +714,11 @@ func resolveSpeedtestCert(db *gorm.DB, domain string) (string, string) {
 	return "", ""
 }
 
-// applyManagedNginxPlan writes the plan's files, deletes stale
-// managed files, and reconciles NginxConfig rows. It refuses to
-// overwrite a manual file that appeared after the plan was built.
+// applyManagedNginxPlan writes the plan's files atomically, deletes
+// stale managed files, and reconciles NginxConfig rows.
 func applyManagedNginxPlan(db *gorm.DB, nginxGen *nginx.ConfigGenerator, plan *managedNginxPlan) error {
-	paths := make([]string, 0, len(plan.files))
-	for path := range plan.files {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	for _, path := range paths {
-		content := plan.files[path]
-		if existing, err := os.ReadFile(path); err == nil {
-			if string(existing) == content {
-				continue
-			}
-			if !nginxGen.IsManagedFile(path) {
-				return NewSystemCommandError(fmt.Sprintf("文件 %s 已存在且不是面板受管文件，拒绝覆盖", path), nil)
-			}
-		}
-		if dir := filepath.Dir(path); dir != "" {
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return NewSystemCommandError("创建 Nginx 配置目录失败: "+err.Error(), err)
-			}
-		}
-		if err := writeFileAtomically(path, []byte(content), 0644); err != nil {
-			return NewSystemCommandError("写入 Nginx 配置失败 "+path+": "+err.Error(), err)
-		}
-	}
-	for _, path := range plan.deletes {
-		if _, desired := plan.files[path]; desired {
-			continue
-		}
-		if !nginxGen.IsManagedFile(path) {
-			continue
-		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return NewSystemCommandError("删除旧 Nginx 配置失败 "+path+": "+err.Error(), err)
-		}
+	if err := nginxGen.ApplyFilePlan(plan.files, plan.deletes); err != nil {
+		return NewSystemCommandError("应用 Nginx 配置文件集失败: "+err.Error(), err)
 	}
 	return reconcileNginxRecords(db, plan)
 }

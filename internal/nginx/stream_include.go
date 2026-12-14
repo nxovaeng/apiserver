@@ -111,6 +111,7 @@ type nginxToken struct {
 type nginxNode struct {
 	name       string
 	args       []string
+	argToks    []nginxToken
 	children   []*nginxNode
 	block      bool
 	line       int
@@ -243,6 +244,7 @@ func parseNginxNodes(toks []nginxToken, pos int, top bool) ([]*nginxNode, int, e
 		}
 		for _, w := range words[1:] {
 			node.args = append(node.args, w.value)
+			node.argToks = append(node.argToks, w)
 		}
 		switch toks[pos].kind {
 		case ';':
@@ -286,6 +288,7 @@ func parseNginxConfig(content string) ([]*nginxNode, error) {
 
 type streamIncludeAnalysis struct {
 	status     string
+	frontMode  string
 	managed    bool
 	conflicts  []string
 	warnings   []string
@@ -377,9 +380,10 @@ func (g *ConfigGenerator) analyzeStreamInclude() streamIncludeAnalysis {
 		conflicts: []string{},
 		warnings:  []string{},
 		insertAt:  -1,
+		frontMode: string(g.frontMode()),
 	}
 	main := g.MainConfig()
-	if g.StreamDir() == "" {
+	if g.StreamDir() == "" && a.frontMode != "http" {
 		a.status = StreamIncludeUnknown
 		a.message = "nginx stream_dir 未配置（apiserver 配置 nginx.stream_dir），无法判断 stream include"
 		return a
@@ -510,6 +514,11 @@ func (g *ConfigGenerator) analyzeStreamInclude() streamIncludeAnalysis {
 					if d.block || d.name != "listen" {
 						continue
 					}
+					// Http front mode: http 443 is the expected shape,
+					// only a stream 443 server collides.
+					if a.frontMode == "http" {
+						continue
+					}
 					if c, w := listen443Conflict(d, "http server"); c != "" {
 						a.conflicts = append(a.conflicts, c)
 					} else if w != "" {
@@ -548,6 +557,9 @@ func (g *ConfigGenerator) analyzeStreamInclude() streamIncludeAnalysis {
 	case len(a.conflicts) > 0:
 		a.status = StreamIncludeConflict
 		a.message = "检测到 443 冲突，拒绝自动修改主配置：" + strings.Join(a.conflicts, "；")
+	case a.frontMode == "http":
+		a.status = StreamIncludeReady
+		a.message = "http 前置模式下 nginx http server 持有 443，不需要 stream include；stream 受管文件仅保留手动 map 条目"
 	case includeFound:
 		a.status = StreamIncludeReady
 		if a.managed {
@@ -777,6 +789,15 @@ var streamIncludeApplyMu sync.Mutex
 func (g *ConfigGenerator) ApplyStreamInclude() StreamIncludeApplyResult {
 	streamIncludeApplyMu.Lock()
 	defer streamIncludeApplyMu.Unlock()
+
+	if string(g.frontMode()) == "http" {
+		return StreamIncludeApplyResult{
+			Status:     StreamIncludeReady,
+			MainConfig: g.MainConfig(),
+			Warnings:   []string{},
+			Message:    "http 前置模式不需要 stream include，未修改主配置",
+		}
+	}
 
 	main := g.MainConfig()
 	a := g.analyzeStreamInclude()
