@@ -14,6 +14,7 @@ import (
 	"xray-panel-server/internal/database"
 	"xray-panel-server/internal/dto"
 	"xray-panel-server/internal/logger"
+	"xray-panel-server/internal/models"
 	"xray-panel-server/internal/nginx"
 	"xray-panel-server/internal/service"
 )
@@ -236,8 +237,21 @@ func cmdNginx(args []string) {
 		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
 		ng.SetDB(db)
 		ng.SetPanelListen(cfg.Server.Listen)
+		if cfg.Nginx.ReloadCmd != "" {
+			ng.SetReloadCmd(cfg.Nginx.ReloadCmd)
+		}
+		if cfg.Nginx.TestCmd != "" {
+			ng.SetTestCmd(cfg.Nginx.TestCmd)
+		}
 
-		if err := ng.SyncStreamConfig(); err != nil {
+		if models.GetFrontMode(db) == models.FrontModeHTTP {
+			// Http front mode has no stream routes to sync alone:
+			// regenerate the aggregated 443 file set and reload.
+			sysSvc := service.NewSystemService(db, cfg, ng)
+			if err := sysSvc.SyncManagedNginx(); err != nil {
+				logger.Fatal("生成 Nginx 配置失败: %v", err)
+			}
+		} else if err := ng.SyncStreamConfig(); err != nil {
 			logger.Fatal("生成 Nginx 配置失败: %v", err)
 		}
 		fmt.Println("Nginx 配置已同步生成")
@@ -275,8 +289,10 @@ func cmdNginx(args []string) {
 			os.Exit(1)
 		}
 
-		cfg, _ := initSystem(*configPath)
+		cfg, db := initSystem(*configPath)
 		ng := nginx.NewGenerator(cfg.Nginx.ConfigDir, cfg.Nginx.StreamDir, cfg.Nginx.MainConfig)
+		ng.SetDB(db)
+		ng.SetPanelListen(cfg.Server.Listen)
 		if err := ng.GeneratePanelConfig(dom, *certPath, *keyPath, cfg.Server.Listen); err != nil {
 			logger.Fatal("生成面板 Nginx 配置失败: %v", err)
 		}

@@ -777,6 +777,8 @@ type SettingsDTO struct {
 	MonthlyNetBaselineSent  string `json:"monthly_net_baseline_sent"`
 	MonthlyNetBaselineRecv  string `json:"monthly_net_baseline_recv"`
 	MonthlyNetBaselineMonth string `json:"monthly_net_baseline_month"`
+	// FrontMode is the global front-door mode: stream (default) or http.
+	FrontMode string `json:"front_mode"`
 }
 
 type UpdateSettingsRequest struct {
@@ -794,6 +796,10 @@ type UpdateSettingsRequest struct {
 	DefaultExpireDays    *int    `json:"default_expire_days"`
 	DirectDomainStrategy *string `json:"direct_domain_strategy"`
 	CNIPFallback         *string `json:"cn_ip_fallback"`
+	// FrontMode, when set to a different mode, runs the transactional
+	// front-mode switch (precheck + file-set swap + nginx restart +
+	// xray restart, rolled back on failure); invalid values are rejected.
+	FrontMode *string `json:"front_mode"`
 }
 
 // SpeedtestStatus is the state of the speedtest origin (the 50MB test

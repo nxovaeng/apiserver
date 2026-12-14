@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"xray-panel-server/internal/config"
@@ -79,6 +80,7 @@ type Generator struct {
 	cnIPFallback         string
 	enableTrafficStats   bool
 	enableSniffing       bool
+	frontMode            models.FrontMode
 }
 
 // NewGenerator creates a new Server-mode Xray configuration generator.
@@ -89,6 +91,7 @@ func NewGenerator() *Generator {
 		directDomainStrategy: "UseIPv4",
 		enableTrafficStats:   true,
 		enableSniffing:       true,
+		frontMode:            models.FrontModeStream,
 	}
 }
 
@@ -147,6 +150,15 @@ func (g *Generator) SetEnableTrafficStats(enabled bool) *Generator {
 	return g
 }
 
+// SetFrontMode selects the global front-door mode the inbounds are
+// generated for: stream (default; domain-bound inbounds terminate TLS
+// in xray) or http (nginx terminates TLS on 443 and routes by
+// location, so domain-bound inbounds run plaintext on loopback).
+func (g *Generator) SetFrontMode(mode models.FrontMode) *Generator {
+	g.frontMode = mode
+	return g
+}
+
 func (g *Generator) SetEnableSniffing(enabled bool) *Generator {
 	g.enableSniffing = enabled
 	return g
@@ -154,6 +166,9 @@ func (g *Generator) SetEnableSniffing(enabled bool) *Generator {
 
 // Generate creates the complete Server-mode Xray configuration.
 func (g *Generator) Generate() (*Config, error) {
+	if _, ok := models.NormalizeFrontMode(string(g.frontMode)); !ok {
+		return nil, fmt.Errorf("invalid front_mode %q: allowed values are stream, http", g.frontMode)
+	}
 	config := &Config{
 		Log: &LogConfig{
 			LogLevel: g.logLevel,

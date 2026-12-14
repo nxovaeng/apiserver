@@ -33,6 +33,7 @@ type subTmplData struct {
 	KeyPath           string
 	SubPath           string
 	ExposeAPI         bool
+	Panel             bool
 	PanelTarget       string
 	SpeedtestSubPath  string
 	SpeedtestFilePath string
@@ -172,15 +173,45 @@ server {
         add_header Cache-Control "no-store";
         add_header Access-Control-Allow-Origin "*";
     }
-{{end}}
+{{end}}{{if .Panel}}
+    # Panel reverse proxy (fallback; endpoint locations win by longest prefix)
+    location / {
+        proxy_pass http://{{.PanelTarget}};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+{{else}}
     location / {
         return 404;
     }
+{{end}}}
+`
+
+// streamManualOnlyTmplStr is the stream file in http front mode: the
+// managed routes and the 443 stream server are removed (the http
+// server owns 443), manual map entries outside the markers are kept
+// verbatim so switching back to stream restores them. Without a
+// stream server referencing $stream_upstream the map is inert.
+const streamManualOnlyTmplStr = `# Managed by Xray Panel: stream routes disabled (http front mode).
+# The http server owns 443 in http front mode, so the managed SNI
+# routes and the stream 443 server are removed. Manual map entries
+# OUTSIDE the managed marker block are kept verbatim and take effect
+# again when switching back to stream mode.
+map $ssl_preread_server_name $stream_upstream {
+    hostnames;
+{{.ManualLines}}    # BEGIN xray-panel managed routes
+    # END xray-panel managed routes
 }
 `
 
 var (
-	panelConfigTmpl  = template.Must(template.New("panel").Parse(panelConfigTmplStr))
-	streamConfigTmpl = template.Must(template.New("stream").Parse(streamConfigTmplStr))
-	subConfigTmpl    = template.Must(template.New("subscription").Parse(subConfigTmplStr))
+	panelConfigTmpl      = template.Must(template.New("panel").Parse(panelConfigTmplStr))
+	streamConfigTmpl     = template.Must(template.New("stream").Parse(streamConfigTmplStr))
+	streamManualOnlyTmpl = template.Must(template.New("stream-manual-only").Parse(streamManualOnlyTmplStr))
+	subConfigTmpl        = template.Must(template.New("subscription").Parse(subConfigTmplStr))
 )

@@ -107,12 +107,16 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		return g.generateWireGuardInbound(inbound)
 	}
 
-	// Proxy inbounds always listen on TCP 127.0.0.1:<port>. A
-	// domain-bound inbound terminates TLS itself: nginx stream only
-	// forwards the raw TLS bytes (SNI routing) and never decrypts, so
-	// xray must hold the certificate and speak TLS/H2 on the loopback
-	// port. Domain-less inbounds run security none on the same
-	// loopback port, reached through a tunnel / local reverse proxy.
+	// Proxy inbounds always listen on TCP 127.0.0.1:<port>. In stream
+	// front mode a domain-bound inbound terminates TLS itself: nginx
+	// stream only forwards the raw TLS bytes (SNI routing) and never
+	// decrypts, so xray must hold the certificate and speak TLS/H2 on
+	// the loopback port. In http front mode nginx terminates TLS on
+	// 443 and routes by location (grpc_pass h2c for xhttp/grpc,
+	// proxy_pass Upgrade for ws), so the inbound runs security none
+	// plaintext on the same loopback port and carries no tlsSettings.
+	// Domain-less inbounds run security none in both modes, reached
+	// through a tunnel / local reverse proxy.
 	var tlsCert, tlsKey, serverName string
 	if inbound.Domain != nil {
 		if d := strings.TrimSpace(inbound.ActualDomain); d != "" {
@@ -124,8 +128,12 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		tlsCert = strings.TrimSpace(inbound.Domain.CertPath)
 		tlsKey = strings.TrimSpace(inbound.Domain.KeyPath)
 	}
-	tlsEnabled := tlsCert != "" && tlsKey != ""
-	if inbound.Domain != nil && !tlsEnabled {
+	httpFront := g.frontMode == models.FrontModeHTTP
+	tlsEnabled := !httpFront && tlsCert != "" && tlsKey != ""
+	if inbound.Domain != nil && (tlsCert == "" || tlsKey == "") {
+		if httpFront {
+			return nil, fmt.Errorf("inbound %q: domain %q has no TLS certificate; upload or issue a certificate before applying (http front mode terminates TLS in nginx, which needs the domain certificate on its 443 server)", inbound.Tag, serverName)
+		}
 		return nil, fmt.Errorf("inbound %q: domain %q has no TLS certificate; upload or issue a certificate before applying (stream SNI mode terminates TLS in xray)", inbound.Tag, serverName)
 	}
 
@@ -205,13 +213,33 @@ func (g *Generator) generateInbound(inbound models.Inbound) (*InboundConfig, err
 		return nil, fmt.Errorf("unsupported transport: %s", inbound.Transport)
 	}
 
-	// Real client IP: a CDN-fronted domain (type=cdn) means
-	// Cloudflare terminates the client connection and forwards the
-	// visitor IP in CF-Connecting-IP; trusting it restores the real
-	// source in xray logs/stats. Direct domains add nothing.
-	if inbound.Domain != nil && inbound.Domain.Type == models.DomainTypeCDN {
-		streamSettings.Sockopt = &SockoptSettings{
-			TrustedXForwardedFor: []string{"CF-Connecting-IP"},
+	// Real client IP. Stream mode: only a CDN-fronted domain
+	// (type=cdn) adds anything — Cloudflare terminates the client
+	// connection and forwards the visitor IP in CF-Connecting-IP, and
+	// trusting it restores the real source in xray logs/stats; direct
+	// domains see the real TCP source already. Http mode: nginx is
+	// the TCP peer for every domain-bound inbound, so the loopback
+	// connection itself carries no client IP and the headers nginx
+	// writes must be trusted instead — X-Forwarded-For for direct
+	// domains, and for CDN domains CF-Connecting-IP first (the XFF
+	// first hop there is the Cloudflare edge, not the visitor) with
+	// X-Forwarded-For as the fallback. Domain-less inbounds trust
+	// nothing in either mode: no panel-managed proxy sits in front of
+	// them, so a forwarded header would be client-spoofable.
+	if inbound.Domain != nil {
+		switch {
+		case httpFront && inbound.Domain.Type == models.DomainTypeCDN:
+			streamSettings.Sockopt = &SockoptSettings{
+				TrustedXForwardedFor: []string{"CF-Connecting-IP", "X-Forwarded-For"},
+			}
+		case httpFront:
+			streamSettings.Sockopt = &SockoptSettings{
+				TrustedXForwardedFor: []string{"X-Forwarded-For"},
+			}
+		case inbound.Domain.Type == models.DomainTypeCDN:
+			streamSettings.Sockopt = &SockoptSettings{
+				TrustedXForwardedFor: []string{"CF-Connecting-IP"},
+			}
 		}
 	}
 

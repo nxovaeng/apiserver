@@ -4318,6 +4318,11 @@ components:
       type: string
       enum: [debug, info, warning, error, none]
 
+    FrontMode:
+      type: string
+      enum: [stream, http]
+      description: "Global front-door mode for public 443: stream (default; nginx stream SNI passthrough, xray terminates TLS) or http (nginx http 443 terminates TLS and routes by location, xhttp/grpc via grpc_pass, ws via proxy_pass Upgrade). Changing it via PUT /settings runs the transactional switch; invalid values are rejected."
+
     SettingsDTO:
       type: object
       required:
@@ -4334,6 +4339,7 @@ components:
         - default_traffic_limit
         - default_expire_days
         - direct_domain_strategy
+        - front_mode
         - monthly_net_baseline_sent
         - monthly_net_baseline_recv
         - monthly_net_baseline_month
@@ -4368,6 +4374,8 @@ components:
         cn_ip_fallback:
           type: string
           description: "Fallback outbound for unmatched CN IPs: outbound tag (default proton), block, direct, or empty to disable the built-in geoip:cn catch-all rule"
+        front_mode:
+          $ref: "#/components/schemas/FrontMode"
         monthly_net_baseline_sent:
           type: string
         monthly_net_baseline_recv:
@@ -4758,6 +4766,11 @@ components:
         cn_ip_fallback:
           type: string
           nullable: true
+        front_mode:
+          allOf:
+            - $ref: "#/components/schemas/FrontMode"
+          nullable: true
+          description: "When different from the current mode, runs the transactional front-mode switch (precheck, file-set swap, nginx restart, xray restart; rolled back on failure). Prefer GET /nginx/front-mode/precheck + POST /nginx/front-mode/switch for the preview flow."
 
     SubscriptionNginxResponse:
       type: object

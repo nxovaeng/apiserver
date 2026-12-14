@@ -119,6 +119,10 @@ xray-panel-server version
 2. **与现有站点共用 443**：`stream` 占了 443，任何 `http` server 都不能再 `listen 443`，只能走内网 `8443` 再由 stream 转发。
    - **节点域名与订阅 / API / 测速域名必须不同**：一个 SNI 只能去一个地方，同名会在 Apply 时报错。订阅与 API 可以共用一个域名（都去 `8443`，在同一个文件里合并）。
    - **同域名且已有手写配置文件**：出于安全考虑，本程序不会覆盖首行没有 `# Managed by Xray Panel` 标记的既有配置文件；此时请勿在入站中绑定该域名，改为在入站设置 **自定义 SNI**。
+2.5 **全局前置模式 `front_mode = stream | http`**（设置 `front_mode`，默认 `stream`）：同一台机只有一个公网 443，两种模式整机二选一，不做入站级混搭。
+   - `stream`（默认，现状）：如上，TLS 端到端、Xray 自终结，适合无手动站点的专用机。
+   - `http`（显式 opt-in）：Nginx 在 `conf.d/<域名>.conf` 的 http server 内终结 TLS（`listen 443 ssl` + `http2 on`，证书取域名记录 / `cert_domain_id` 匹配结果），按 location 分流——xhttp 与 grpc 走 `grpc_pass grpc://127.0.0.1:<port>`（上游 h2c，`grpc_read/send_timeout 2h`、`grpc_buffer_size 64k`、`client_max_body_size 0`），ws 走 `proxy_pass` + Upgrade 长超时；Xray 入站改为 `security: none` 回环明文，真实 IP 靠 `trustedXForwardedFor` 还原（直连信任 `X-Forwarded-For`，CDN 域名 `CF-Connecting-IP` 优先 + `X-Forwarded-For`）。订阅 / API / 面板 / 测速 location 合并进同一域名 server，**可与节点同域名共存**（同名禁令仅 stream 模式保留）；同域名多入站靠不同 path/serviceName 区分，互为前缀的 path/serviceName 在保存与生成时都会被拒绝。手动 location 写在 `# BEGIN/END xray-panel managed locations` 标记**外**会被保留，标记内是生成区不要手改；手动已有同域名 443 server 时拒绝接管、不会覆盖。前置要求：Nginx 带 `--with-http_grpc_module` 与 http2 模块（`nginx -V` 核对，预检接口会查）。订阅链接在两种模式下完全一致，切换不用换链接；CDN 侧清单不变（橙云、Full (Strict)、开 gRPC、`/x/` Bypass、HTTP/2 to origin），只是回源落点从 stream 443 变 http 443、源站证书由 Nginx 出示。
+   - **切换是单次事务**：`GET /api/v1/nginx/front-mode/precheck?target=http` 先出结构化预检报告（绑域名入站证书、path 前缀冲突、手动同域名 443 冲突、grpc/stream 模块、443 冲突口径按目标模式反转、手动 stream 条目 / 手动 location 丢失警告、文件增删预览），`POST /api/v1/nginx/front-mode/switch` 带预览信息执行：生成新文件集 → 临时目录组装 `nginx -t` → 原子替换 → 重启 Nginx（443 监听类型变化不能靠 reload 换 socket）+ 重启 Xray，任一步失败回滚文件集、`front_mode` 与 Xray 旧配置。切到 http 时 stream 受管路由与 443 server 被移除、手动 map 条目保留（无 server 引用时警告）；切回 stream 为逆操作，标记外手动 location 将丢失（预检会警告，请先导出）。`PUT /settings` 改 `front_mode` 走同一事务；Apply 的脏检查包含已应用模式。证书续期：http 模式下节点证书只被 Nginx 使用，acme.sh 的 `--reloadcmd "systemctl reload nginx"` 即可生效；stream 模式下节点证书由 Xray 持有，续期后还需 Apply / 重启 Xray 才会换新证。
 3. **多优选域名与传输档位**：入站可挂多个 `endpoints`（只变优选地址/端口/mode；SNI 恒为入站实际域名、Path 恒为入站 path、Host 按传输派生——xhttp 留空取 SNI、ws 等于 SNI 域名，均不可按 endpoint 修改），订阅（base64/plain/json/clash）按启用 endpoint 一条一条展开，无 endpoint 时回落 SNI 域名:443 单链接。xhttp `mode` 由客户端按 endpoint 选择（`packet-up` 默认 / `stream-up` / `stream-one`，空=packet-up；非 xhttp 的 endpoint 带 mode 会被拒绝），服务端入站恒 `mode: auto` 三种全接受，同一入站可 CDN 条目 packet-up 与直连条目 stream-up/one 并存；xhttp 链接带固定 XMUX 预设（`extra.xmux` / Clash `reuse-settings`，maxConnections=3、hMaxRequestTimes=600-900、hMaxReusableSecs=1800-3000），服务端配置不带 xmux。Xray API 端口默认 `61085`（`xray.api_port`），入站随机/手动端口都会避开它。
 4. **从旧 HTTP 反代版升级**：下一次 Apply 会自动删掉节点域名旧的 `conf.d/<域名>.conf`（http 443），并把有域名的入站改成 Xray TLS 终结 + TCP 回环端口。升级前确认：有域名的入站都有证书（无证书的域名入站 Apply 会报错），且 `nginx.conf` 已加 `stream` include。升级后验证：`openssl s_client -connect <IP>:443 -servername <节点域名>` 应返回该域名的证书，空闲 2 分钟不断连。
 
@@ -137,7 +141,7 @@ xray-panel-server/
 │   ├── geodata/               # geosite.dat / geoip.dat 解析
 │   ├── logger/                # 日志封装
 │   ├── models/                # GORM 数据模型与默认设置/路由预设
-│   ├── nginx/                 # Nginx stream SNI + 内网 HTTP 配置生成器（stream.d / conf.d）
+│   ├── nginx/                 # Nginx 前置模式生成器：stream SNI（stream.d）/ http 443 location 聚合（conf.d）
 │   ├── service/               # 业务逻辑（Token/User/Inbound/Outbound/Routing/Domain/WG/System/Subscription）
 │   ├── system/                # 主机指标采集与 systemd 日志读取
 │   ├── utils/                 # 证书解析、随机值、分享链接解析

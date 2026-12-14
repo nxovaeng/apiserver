@@ -40,6 +40,7 @@ type SpeedtestService struct {
 }
 
 func NewSpeedtestService(db *gorm.DB, cfg *config.Config, nginxGen *nginx.ConfigGenerator) *SpeedtestService {
+	wireNginxGen(db, cfg, nginxGen)
 	return &SpeedtestService{db: db, cfg: cfg, nginxGen: nginxGen}
 }
 
@@ -121,7 +122,15 @@ func (s *SpeedtestService) GetStatus() (*dto.SpeedtestStatus, error) {
 	}
 	if enabled && domain != "" {
 		st.URL = fmt.Sprintf("https://%s%s/%s", domain, subpath, speedtestFileName)
-		st.ConfigPath = s.nginxGen.SpeedtestConfigPath()
+		if s.nginxGen != nil {
+			// Http front mode folds the speedtest location into the
+			// domain's aggregated 443 server file.
+			if models.GetFrontMode(s.db) == models.FrontModeHTTP {
+				st.ConfigPath = s.nginxGen.DomainConfigPath(domain)
+			} else {
+				st.ConfigPath = s.nginxGen.SpeedtestConfigPath()
+			}
+		}
 	}
 	return st, nil
 }
@@ -147,41 +156,22 @@ func (s *SpeedtestService) ensureTestFile() error {
 	return f.Sync()
 }
 
-// applyNginx writes the speedtest server block and reloads nginx.
-func (s *SpeedtestService) applyNginx(domain, subpath string) error {
-	var certPath, keyPath string
-	var dom models.Domain
-	if err := s.db.Where("domain = ?", domain).First(&dom).Error; err == nil && dom.CertPath != "" && dom.KeyPath != "" {
-		if fileExists(dom.CertPath) && fileExists(dom.KeyPath) {
-			certPath = dom.CertPath
-			keyPath = dom.KeyPath
-		}
-	} else {
-		// Try wildcard match (e.g. *.example.com for jp-speed.example.com)
-		parts := strings.Split(domain, ".")
-		if len(parts) > 2 {
-			wildcard := "*." + strings.Join(parts[1:], ".")
-			if err := s.db.Where("domain = ?", wildcard).First(&dom).Error; err == nil && dom.CertPath != "" && dom.KeyPath != "" {
-				if fileExists(dom.CertPath) && fileExists(dom.KeyPath) {
-					certPath = dom.CertPath
-					keyPath = dom.KeyPath
-				}
-			}
-		}
+// syncNginx regenerates the managed nginx file set (the speedtest
+// location is folded into the aggregated domain server in http front
+// mode, standalone speedtest.conf in stream mode) and reloads nginx.
+// strict makes a missing speedtest certificate a hard error in http
+// mode, where nginx terminates TLS and cannot serve the domain
+// without one.
+func (s *SpeedtestService) syncNginx(strict bool) error {
+	if s.nginxGen == nil {
+		return NewInternalError("Nginx generator not configured", nil)
 	}
-
-	if err := s.nginxGen.WriteSpeedtestConfig(domain, subpath, s.filePath(), certPath, keyPath); err != nil {
-		return err
+	strictTarget := ""
+	if strict {
+		strictTarget = "speedtest"
 	}
-	return s.nginxGen.Reload()
-}
-
-// removeNginx deletes the speedtest server block and reloads nginx.
-func (s *SpeedtestService) removeNginx() error {
-	if err := s.nginxGen.RemoveSpeedtestConfig(); err != nil {
-		return err
-	}
-	return s.nginxGen.Reload()
+	_, err := syncManagedNginx(s.db, s.nginxGen, true, strictTarget)
+	return err
 }
 
 // UpdateSettings saves the speedtest domain/subpath. When the origin is
@@ -219,7 +209,7 @@ func (s *SpeedtestService) UpdateSettings(req dto.UpdateSpeedtestRequest) (*dto.
 		if err := validateSpeedtestDomain(domain); err != nil {
 			return nil, err
 		}
-		if err := s.applyNginx(domain, subpath); err != nil {
+		if err := s.syncNginx(true); err != nil {
 			return nil, err
 		}
 	}
@@ -233,16 +223,19 @@ func (s *SpeedtestService) Start() (*dto.SpeedtestStatus, error) {
 	if err := validateSpeedtestDomain(domain); err != nil {
 		return nil, err
 	}
-	subpath, _ := normalizeSpeedtestSubpath(s.get("speedtest_subpath", "/speedtest"))
+	if _, err := normalizeSpeedtestSubpath(s.get("speedtest_subpath", "/speedtest")); err != nil {
+		return nil, err
+	}
 
 	if err := s.ensureTestFile(); err != nil {
 		return nil, NewInternalError("创建测速文件失败", err)
 	}
-	if err := s.applyNginx(domain, subpath); err != nil {
-		return nil, NewInternalError("应用测速 nginx 配置失败", err)
-	}
 	if err := s.setEnabled(true); err != nil {
 		return nil, err
+	}
+	if err := s.syncNginx(true); err != nil {
+		_ = s.setEnabled(false)
+		return nil, NewInternalError("应用测速 nginx 配置失败", err)
 	}
 	return s.GetStatus()
 }
@@ -251,11 +244,12 @@ func (s *SpeedtestService) Start() (*dto.SpeedtestStatus, error) {
 // reloads nginx and marks the origin disabled. The test file stays on
 // disk so the next Start is instant; without a route it cannot be fetched.
 func (s *SpeedtestService) Stop() (*dto.SpeedtestStatus, error) {
-	if err := s.removeNginx(); err != nil {
-		return nil, NewInternalError("移除测速 nginx 配置失败", err)
-	}
 	if err := s.setEnabled(false); err != nil {
 		return nil, err
+	}
+	if err := s.syncNginx(false); err != nil {
+		_ = s.setEnabled(true)
+		return nil, NewInternalError("移除测速 nginx 配置失败", err)
 	}
 	return s.GetStatus()
 }

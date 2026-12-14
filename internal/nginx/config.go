@@ -70,6 +70,15 @@ func (g *ConfigGenerator) SetDB(db *gorm.DB) {
 	g.db = db
 }
 
+// frontMode is the configured global front mode (stream when no DB is
+// attached, e.g. pure generator tests).
+func (g *ConfigGenerator) frontMode() models.FrontMode {
+	if g.db == nil {
+		return models.FrontModeStream
+	}
+	return models.GetFrontMode(g.db)
+}
+
 func (g *ConfigGenerator) SetSpeedtestFileDir(dir string) {
 	if dir != "" {
 		g.speedtestFileDir = dir
@@ -213,26 +222,76 @@ func (g *ConfigGenerator) writeConfig(filename string, content string) error {
 // SyncStreamConfig). The panel domain is passed as an extra HTTP domain so
 // its stream route survives even though it has no DB row.
 func (g *ConfigGenerator) GeneratePanelConfig(domain, certPath, keyPath, listenAddr string) error {
-	parts := strings.Split(listenAddr, ":")
-	port := parts[len(parts)-1]
+	if g.frontMode() == models.FrontModeHTTP {
+		return g.generatePanelConfigHTTP(domain, certPath, keyPath, listenAddr)
+	}
+	g.SetPanelListen(listenAddr)
+	body, err := g.RenderPanelConfig(domain, certPath, keyPath)
+	if err != nil {
+		return err
+	}
+	filename := filepath.Join(g.configDir, fmt.Sprintf("%s.conf", domain))
+	if err := g.writeConfig(filename, body); err != nil {
+		return err
+	}
+	return g.SyncStreamConfig(domain)
+}
 
+// RenderPanelConfig renders the stream-mode standalone panel server
+// body (internal 8443) without the managed header.
+func (g *ConfigGenerator) RenderPanelConfig(domain, certPath, keyPath string) (string, error) {
+	_, port, err := net.SplitHostPort(g.panelTarget())
+	if err != nil || port == "" {
+		port = "8082"
+	}
 	data := panelTmplData{
 		Domain:   domain,
 		CertPath: certPath,
 		KeyPath:  keyPath,
 		Port:     port,
 	}
-
 	var buf bytes.Buffer
 	if err := panelConfigTmpl.Execute(&buf, data); err != nil {
-		return fmt.Errorf("failed to execute panel template: %w", err)
+		return "", fmt.Errorf("failed to execute panel template: %w", err)
 	}
+	return buf.String(), nil
+}
 
-	filename := filepath.Join(g.configDir, fmt.Sprintf("%s.conf", domain))
-	if err := g.writeConfig(filename, buf.String()); err != nil {
+// generatePanelConfigHTTP folds the panel location into the domain's
+// aggregated http 443 server, preserving existing managed locations
+// (node/sub/API) and manual locations. The next regular sync
+// regenerates the managed block from the DB and rediscovers the panel
+// domain from this file.
+func (g *ConfigGenerator) generatePanelConfigHTTP(domain, certPath, keyPath, listenAddr string) error {
+	g.SetPanelListen(listenAddr)
+	spec := HTTPFrontSpec{Domain: domain, CertPath: certPath, KeyPath: keyPath, Panel: true}
+	path := g.DomainConfigPath(domain)
+	if existing, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(existing)) != "" {
+		if !g.isManagedFile(path) {
+			return fmt.Errorf("file %s exists and is not managed by Xray Panel", path)
+		}
+		content := string(existing)
+		if inner := ExtractManagedLocations(content); inner != "" {
+			preserved := strings.TrimRight(inner, "\n")
+			if _, isPanel := g.DiscoverPanelDomains()[strings.ToLower(domain)]; !isPanel {
+				preserved += "\n" + strings.TrimRight(renderPanelLocation(g.panelTarget()), "\n")
+			}
+			spec.PreservedManagedLocations = preserved
+		} else if unknown := extractUnknownLocationBlocks(content, map[string]bool{"/": true}); unknown != "" {
+			// Stream-mode endpoint file: carry its sub/API/speedtest
+			// locations into the managed block until the next sync
+			// regenerates them from the DB.
+			spec.PreservedManagedLocations = unknown + "\n" + strings.TrimRight(renderPanelLocation(g.panelTarget()), "\n")
+		}
+	}
+	body, warnings, err := g.RenderHTTPFrontConfig(spec)
+	if err != nil {
 		return err
 	}
-	return g.SyncStreamConfig(domain)
+	for _, w := range warnings {
+		applogger.Warn("%s", w)
+	}
+	return g.writeConfig(path, body)
 }
 
 // SpeedtestConfigPath is the managed nginx config file for the speedtest
@@ -242,14 +301,24 @@ func (g *ConfigGenerator) SpeedtestConfigPath() string {
 	return filepath.Join(g.configDir, "speedtest.conf")
 }
 
-// WriteSpeedtestConfig renders the speedtest origin server block (serves
-// the 50MB test file under subpath, everything else 404) and writes it as
-// a managed file, then validates the nginx config. If certPath and keyPath are provided,
-// it configures HTTPS (port 443 ssl with http2) with HTTP-to-HTTPS redirect. Call Reload afterwards.
-func (g *ConfigGenerator) WriteSpeedtestConfig(domain, subpath, filePath, certPath, keyPath string) error {
-	var content string
+// RenderSpeedtestConfig renders the standalone speedtest origin
+// server block body (without the managed header). Stream mode: the
+// https server listens on the internal 127.0.0.1:8443 behind the
+// stream SNI route. Http mode: it listens on public 443 directly
+// (only used when the speedtest domain is not folded into an
+// aggregated spec). Without a certificate it serves plain http 80
+// only. Panel folds the panel fallback location in instead of 404.
+func (g *ConfigGenerator) RenderSpeedtestConfig(domain, subpath, filePath, certPath, keyPath string, panel, httpFront bool) string {
+	root := "    location / {\n        return 404;\n    }\n"
+	if panel {
+		root = renderPanelLocation(g.panelTarget())
+	}
 	if certPath != "" && keyPath != "" {
-		content = fmt.Sprintf(`server {
+		listen := "    listen 127.0.0.1:8443 ssl;\n"
+		if httpFront {
+			listen = "    listen 443 ssl;\n    listen [::]:443 ssl;\n"
+		}
+		return fmt.Sprintf(`server {
     listen 80;
     listen [::]:80;
     server_name %s;
@@ -257,8 +326,7 @@ func (g *ConfigGenerator) WriteSpeedtestConfig(domain, subpath, filePath, certPa
 }
 
 server {
-    listen 127.0.0.1:8443 ssl;
-    http2 on;
+%s    http2 on;
     server_name %s;
 
     ssl_certificate %s;
@@ -281,13 +349,10 @@ server {
         add_header Access-Control-Allow-Origin "*";
     }
 
-    location / {
-        return 404;
-    }
-}
-`, domain, domain, certPath, keyPath, subpath, filePath)
-	} else {
-		content = fmt.Sprintf(`server {
+%s}
+`, domain, listen, domain, certPath, keyPath, subpath, filePath, root)
+	}
+	return fmt.Sprintf(`server {
     listen 80;
     listen [::]:80;
     server_name %s;
@@ -304,18 +369,28 @@ server {
         add_header Access-Control-Allow-Origin "*";
     }
 
-    location / {
-        return 404;
-    }
+%s}
+`, domain, subpath, filePath, root)
 }
-`, domain, subpath, filePath)
-	}
+
+// WriteSpeedtestConfig writes the standalone speedtest config as a
+// managed file and validates the nginx config. In stream mode it also
+// adds the domain's stream route to 8443; in http mode there is no
+// stream server, so nothing else is synced. The service layer
+// normally goes through the unified managed-nginx sync instead, which
+// folds the speedtest location into the aggregated domain server in
+// http mode. Call Reload afterwards.
+func (g *ConfigGenerator) WriteSpeedtestConfig(domain, subpath, filePath, certPath, keyPath string) error {
+	httpFront := g.frontMode() == models.FrontModeHTTP
+	content := g.RenderSpeedtestConfig(domain, subpath, filePath, certPath, keyPath, false, httpFront)
 	if err := g.writeConfig(g.SpeedtestConfigPath(), content); err != nil {
 		return err
 	}
-	// Speedtest domain is an HTTP domain: add its stream route to 8443.
-	if err := g.SyncStreamConfig(domain); err != nil {
-		return err
+	if !httpFront {
+		// Speedtest domain is an HTTP domain: add its stream route to 8443.
+		if err := g.SyncStreamConfig(domain); err != nil {
+			return err
+		}
 	}
 	return g.TestConfig()
 }
@@ -333,9 +408,11 @@ func (g *ConfigGenerator) RemoveSpeedtestConfig() error {
 	if err := os.Remove(path); err != nil {
 		return err
 	}
-	// Drop the speedtest domain's stream route as well.
-	if err := g.SyncStreamConfig(); err != nil {
-		return err
+	if g.frontMode() != models.FrontModeHTTP {
+		// Drop the speedtest domain's stream route as well.
+		if err := g.SyncStreamConfig(); err != nil {
+			return err
+		}
 	}
 	return g.TestConfig()
 }
@@ -490,6 +567,38 @@ func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDo
 	if err := g.ValidateStreamDir(); err != nil {
 		return err
 	}
+	body, _, err := g.RenderStreamConfig(inbounds, httpDomains)
+	if err != nil {
+		return err
+	}
+	filename := g.StreamConfigPath()
+	if err := g.writeConfig(filename, body); err != nil {
+		return err
+	}
+	if err := g.recordConfig("", "", filename, "stream"); err != nil {
+		applogger.Warn("failed to record nginx stream config: %v", err)
+	}
+	return nil
+}
+
+// checkStreamFileTakeover refuses to regenerate over a stream file
+// that exists, is non-empty, and is not panel-managed.
+func (g *ConfigGenerator) checkStreamFileTakeover() error {
+	path := g.StreamConfigPath()
+	if data, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(data)) != "" && !g.isManagedFile(path) {
+		return fmt.Errorf("文件 %s 已存在且不是面板受管文件，拒绝接管；手动 stream 配置请另建 stream.d 文件", path)
+	}
+	return nil
+}
+
+// RenderStreamConfig renders the stream file body (without the
+// managed header) plus merge warnings, without writing anything, so
+// callers can assemble and validate a whole file set before
+// replacing live files.
+func (g *ConfigGenerator) RenderStreamConfig(inbounds []models.Inbound, httpDomains []string) (string, []string, error) {
+	if err := g.checkStreamFileTakeover(); err != nil {
+		return "", nil, err
+	}
 
 	routes := make([]streamRouteData, 0, len(inbounds)+len(httpDomains))
 	seen := make(map[string]string, len(routes))
@@ -526,12 +635,12 @@ func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDo
 			continue
 		}
 		if err := add(domain, fmt.Sprintf("127.0.0.1:%d", inb.Port)); err != nil {
-			return err
+			return "", nil, err
 		}
 	}
 	for _, d := range httpDomains {
 		if err := add(d, InternalHTTPAddr); err != nil {
-			return err
+			return "", nil, err
 		}
 	}
 
@@ -543,17 +652,35 @@ func (g *ConfigGenerator) GenerateStreamConfig(inbounds []models.Inbound, httpDo
 
 	var buf bytes.Buffer
 	if err := streamConfigTmpl.Execute(&buf, streamTmplData{Routes: routes, ManualLines: manualLines}); err != nil {
-		return fmt.Errorf("failed to execute stream template: %w", err)
+		return "", nil, fmt.Errorf("failed to execute stream template: %w", err)
 	}
+	return buf.String(), g.LastStreamWarnings(), nil
+}
 
-	filename := g.StreamConfigPath()
-	if err := g.writeConfig(filename, buf.String()); err != nil {
-		return err
+// RenderStreamManualOnlyConfig renders the stream file for http
+// front mode: managed routes and the 443 stream server removed,
+// manual map entries preserved (with a warning that nothing
+// references them until switching back to stream).
+func (g *ConfigGenerator) RenderStreamManualOnlyConfig() (string, []string, error) {
+	if err := g.checkStreamFileTakeover(); err != nil {
+		return "", nil, err
 	}
-	if err := g.recordConfig("", "", filename, "stream"); err != nil {
-		applogger.Warn("failed to record nginx stream config: %v", err)
+	manualLines, _ := g.mergeManualStreamRoutes(nil)
+	warnings := g.LastStreamWarnings()
+	hasManual := false
+	for _, line := range strings.Split(manualLines, "\n") {
+		if streamMapEntryRe.MatchString(strings.TrimSpace(line)) {
+			hasManual = true
+		}
 	}
-	return nil
+	if hasManual {
+		warnings = append(warnings, "stream map 手动条目已保留，但 http 前置模式下没有 stream server 引用它们，切回 stream 模式后恢复生效")
+	}
+	var buf bytes.Buffer
+	if err := streamManualOnlyTmpl.Execute(&buf, streamTmplData{ManualLines: manualLines}); err != nil {
+		return "", nil, fmt.Errorf("failed to execute stream manual-only template: %w", err)
+	}
+	return buf.String(), warnings, nil
 }
 
 // collectHTTPDomains returns the HTTP domains that must reach the internal
@@ -602,6 +729,24 @@ func (g *ConfigGenerator) collectHTTPDomains(exclude map[string]bool) []string {
 				continue
 			}
 			add(parseServerName(p))
+		}
+	}
+	return out
+}
+
+// ScanManagedServerNames maps lower-cased server_name to file path
+// for managed conf.d files, skipping skipFiles (paths the caller is
+// about to delete or replace).
+func (g *ConfigGenerator) ScanManagedServerNames(skipFiles map[string]bool) map[string]string {
+	out := map[string]string{}
+	for _, p := range g.ManagedConfDFiles() {
+		if skipFiles[p] {
+			continue
+		}
+		if name := parseServerName(p); name != "" {
+			if _, exists := out[strings.ToLower(name)]; !exists {
+				out[strings.ToLower(name)] = p
+			}
 		}
 	}
 	return out
@@ -690,6 +835,39 @@ type EndpointProxySpec struct {
 	KeyPath   string
 	SubPath   string
 	ExposeAPI bool
+	// Panel folds the panel fallback location into this server
+	// instead of the default 404 (mode conversion / shared domain).
+	Panel bool
+	// SpeedtestSubPath/SpeedtestFilePath fold the exact speedtest
+	// file location in when both are set.
+	SpeedtestSubPath  string
+	SpeedtestFilePath string
+}
+
+// RenderEndpointConfig renders one standalone endpoint (subscription
+// and/or API, internal 8443) server file body without the managed
+// header, without writing anything.
+func (g *ConfigGenerator) RenderEndpointConfig(spec EndpointProxySpec) (string, error) {
+	subPath := ""
+	if spec.SubPath != "" {
+		subPath = models.NormalizeSubPath(spec.SubPath)
+	}
+	data := subTmplData{
+		Domain:            spec.Domain,
+		CertPath:          spec.CertPath,
+		KeyPath:           spec.KeyPath,
+		SubPath:           subPath,
+		ExposeAPI:         spec.ExposeAPI,
+		Panel:             spec.Panel,
+		PanelTarget:       g.panelTarget(),
+		SpeedtestSubPath:  spec.SpeedtestSubPath,
+		SpeedtestFilePath: spec.SpeedtestFilePath,
+	}
+	var buf bytes.Buffer
+	if err := subConfigTmpl.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("failed to execute endpoint nginx template for %s: %w", spec.Domain, err)
+	}
+	return buf.String(), nil
 }
 
 // SyncEndpointProxies writes standalone endpoint proxy configs (API and/or subscription) for desired domains
@@ -719,35 +897,22 @@ func (g *ConfigGenerator) SyncEndpointProxies(desired map[string]EndpointProxySp
 	written := make(map[string]string, len(desired))
 	for _, spec := range desired {
 		filename := filepath.Join(g.configDir, fmt.Sprintf("%s.conf", spec.Domain))
-		subPath := ""
-		if spec.SubPath != "" {
-			subPath = models.NormalizeSubPath(spec.SubPath)
-		}
-		data := subTmplData{
-			Domain:      spec.Domain,
-			CertPath:    spec.CertPath,
-			KeyPath:     spec.KeyPath,
-			SubPath:     subPath,
-			ExposeAPI:   spec.ExposeAPI,
-			PanelTarget: g.panelTarget(),
-		}
-		if g.db != nil && models.GetSettingValue(g.db, "speedtest_enabled", "false") == "true" {
+		if spec.SpeedtestFilePath == "" && g.db != nil && models.GetSettingValue(g.db, "speedtest_enabled", "false") == "true" {
 			speedDom := strings.TrimSpace(models.GetSettingValue(g.db, "speedtest_domain", ""))
 			if speedDom != "" && strings.EqualFold(spec.Domain, speedDom) {
 				sub := models.GetSettingValue(g.db, "speedtest_subpath", "/speedtest")
 				if !strings.HasPrefix(sub, "/") {
 					sub = "/" + sub
 				}
-				data.SpeedtestSubPath = strings.TrimRight(sub, "/")
-				data.SpeedtestFilePath = filepath.Join(g.SpeedtestFileDir(), "50mb.bin")
+				spec.SpeedtestSubPath = strings.TrimRight(sub, "/")
+				spec.SpeedtestFilePath = filepath.Join(g.SpeedtestFileDir(), "50mb.bin")
 			}
 		}
-
-		var buf bytes.Buffer
-		if err := subConfigTmpl.Execute(&buf, data); err != nil {
-			return nil, fmt.Errorf("failed to execute endpoint nginx template for %s: %w", spec.Domain, err)
+		body, err := g.RenderEndpointConfig(spec)
+		if err != nil {
+			return nil, err
 		}
-		if err := g.writeConfig(filename, buf.String()); err != nil {
+		if err := g.writeConfig(filename, body); err != nil {
 			return nil, err
 		}
 		if err := g.recordConfig("", spec.Domain, filename, "endpoint"); err != nil {

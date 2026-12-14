@@ -30,7 +30,22 @@ type SystemService struct {
 }
 
 func NewSystemService(db *gorm.DB, cfg *config.Config, nginxGen *nginx.ConfigGenerator) *SystemService {
+	wireNginxGen(db, cfg, nginxGen)
 	return &SystemService{db: db, cfg: cfg, nginxGen: nginxGen}
+}
+
+// wireNginxGen attaches the DB (front_mode, settings, records) and
+// the configured speedtest file directory to the shared generator.
+func wireNginxGen(db *gorm.DB, cfg *config.Config, nginxGen *nginx.ConfigGenerator) {
+	if nginxGen == nil {
+		return
+	}
+	if db != nil {
+		nginxGen.SetDB(db)
+	}
+	if cfg != nil && cfg.Speedtest.FileDir != "" {
+		nginxGen.SetSpeedtestFileDir(cfg.Speedtest.FileDir)
+	}
 }
 
 func (s *SystemService) GetSettings() (*dto.SettingsDTO, error) {
@@ -69,6 +84,7 @@ func (s *SystemService) GetSettings() (*dto.SettingsDTO, error) {
 		DefaultExpireDays:       expireDays,
 		DirectDomainStrategy:    get("direct_domain_strategy", "UseIPv4"),
 		CNIPFallback:            get("cn_ip_fallback", "proton"),
+		FrontMode:               string(models.GetFrontMode(s.db)),
 		MonthlyNetBaselineSent:  get("monthly_net_baseline_sent", ""),
 		MonthlyNetBaselineRecv:  get("monthly_net_baseline_recv", ""),
 		MonthlyNetBaselineMonth: get("monthly_net_baseline_month", ""),
@@ -159,6 +175,18 @@ func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.Sett
 		// Empty disables the built-in geoip:cn → Proton catch-all rule.
 		updates["cn_ip_fallback"] = strings.TrimSpace(*req.CNIPFallback)
 	}
+	frontModeTarget := models.GetFrontMode(s.db)
+	frontModeChanged := false
+	if req.FrontMode != nil {
+		mode, ok := models.NormalizeFrontMode(*req.FrontMode)
+		if !ok {
+			return nil, NewValidationError("无效的 front_mode，允许值: stream, http")
+		}
+		frontModeTarget = mode
+		frontModeChanged = mode != models.GetFrontMode(s.db)
+		updates["front_mode"] = string(mode)
+	}
+	_ = frontModeTarget
 
 	for key, val := range updates {
 		var setting models.Setting
@@ -177,7 +205,11 @@ func (s *SystemService) UpdateSettings(req dto.UpdateSettingsRequest) (*dto.Sett
 	nginxNeedsSync := req.SubNginxEnabled != nil || req.APINginxEnabled != nil ||
 		((req.SubDomain != nil || req.SubPath != nil) && models.GetSubNginxEnabled(s.db)) ||
 		(req.APIDomain != nil && models.GetAPINginxEnabled(s.db))
-	if s.nginxGen != nil && nginxNeedsSync {
+	// A front_mode change is not synced here: nginx and xray must
+	// switch together, which Apply (dirty via applied front mode)
+	// performs. Syncing nginx alone would proxy to inbounds still
+	// running the old mode's TLS shape.
+	if s.nginxGen != nil && nginxNeedsSync && !frontModeChanged {
 		if _, err := syncManagedNginx(s.db, s.nginxGen, true, ""); err != nil {
 			applogger.Warn("Failed to sync endpoint Nginx after settings update: %v", err)
 		}
@@ -220,6 +252,12 @@ func (s *SystemService) ApplySubscriptionNginx(certDomainID string) (*dto.Subscr
 		return nil, err
 	}
 
+	route := subDomain + " -> " + nginx.InternalHTTPAddr
+	message := "订阅域名 Nginx 反代配置已生成并生效（仅放行 " + subPath + "/ 路径）"
+	if info.FrontMode == string(models.FrontModeHTTP) {
+		route = subDomain + subPath + "/ -> nginx http 443 location"
+		message = "订阅域名 Nginx 反代已合并进 http 前置 443 server（仅放行 " + subPath + "/ 路径，可与节点同域名）"
+	}
 	return &dto.SubscriptionNginxResponse{
 		Enabled:           true,
 		Domain:            subDomain,
@@ -227,10 +265,10 @@ func (s *SystemService) ApplySubscriptionNginx(certDomainID string) (*dto.Subscr
 		ConfigPath:        info.SubConfigPath,
 		MatchedCertDomain: info.SubMatchedCert,
 		StreamConfigPath:  info.StreamConfigPath,
-		StreamRoute:       subDomain + " -> " + nginx.InternalHTTPAddr,
+		StreamRoute:       route,
 		Warnings:          info.Warnings,
 		Reloaded:          true,
-		Message:           "订阅域名 Nginx 反代配置已生成并生效（仅放行 " + subPath + "/ 路径）",
+		Message:           message,
 	}, nil
 }
 
@@ -284,6 +322,12 @@ func (s *SystemService) ApplyAPINginx(certDomainID string) (*dto.APINginxRespons
 		return nil, err
 	}
 
+	route := apiDomain + " -> " + nginx.InternalHTTPAddr
+	message := "API 域名 Nginx HTTPS 反代已生效（支持直连 HTTPS 与 Cloudflare CDN，SSE 缓冲已关闭）"
+	if info.FrontMode == string(models.FrontModeHTTP) {
+		route = apiDomain + "/api/v1/ -> nginx http 443 location"
+		message = "API 域名 Nginx 反代已合并进 http 前置 443 server（/api/v1/ location，可与节点同域名，SSE 缓冲已关闭）"
+	}
 	return &dto.APINginxResponse{
 		Enabled:           true,
 		Domain:            apiDomain,
@@ -291,10 +335,10 @@ func (s *SystemService) ApplyAPINginx(certDomainID string) (*dto.APINginxRespons
 		ConfigPath:        info.APIConfigPath,
 		MatchedCertDomain: info.APIMatchedCert,
 		StreamConfigPath:  info.StreamConfigPath,
-		StreamRoute:       apiDomain + " -> " + nginx.InternalHTTPAddr,
+		StreamRoute:       route,
 		Warnings:          info.Warnings,
 		Reloaded:          true,
-		Message:           "API 域名 Nginx HTTPS 反代已生效（支持直连 HTTPS 与 Cloudflare CDN，SSE 缓冲已关闭）",
+		Message:           message,
 	}, nil
 }
 
@@ -337,184 +381,15 @@ func upsertSettingKV(db *gorm.DB, key, val string) error {
 	return nil
 }
 
-type managedNginxSyncInfo struct {
-	SubConfigPath    string
-	SubMatchedCert   string
-	APIConfigPath    string
-	APIMatchedCert   string
-	StreamConfigPath string
-	Warnings         []string
-}
-
-func syncManagedNginx(db *gorm.DB, nginxGen *nginx.ConfigGenerator, reload bool, strictTarget string) (managedNginxSyncInfo, error) {
-	var info managedNginxSyncInfo
-	if nginxGen == nil {
-		return info, nil
+// SyncManagedNginx regenerates the whole managed nginx file set for
+// the current front mode and reloads nginx (CLI `nginx sync` in http
+// mode, where there is no stream file to sync alone).
+func (s *SystemService) SyncManagedNginx() error {
+	if s.nginxGen == nil {
+		return NewInternalError("Nginx generator not configured", nil)
 	}
-
-	var inbounds []models.Inbound
-	if err := db.Preload("Domain").Where("enabled = ?", true).Order("id ASC").Find(&inbounds).Error; err != nil {
-		return info, NewInternalError("Failed to load inbounds for Nginx sync", err)
-	}
-
-	// Stream SNI mode: one SNI can only go to one upstream, so a
-	// subscription / API domain must not share a node domain. The old HTTP
-	// generator merged them into one server block; the stream generator
-	// cannot, and silently dropping the endpoint would be worse than
-	// failing loudly here.
-	if models.GetSettingValue(db, "speedtest_enabled", "false") == "true" {
-		if speedDom := strings.TrimSpace(models.GetSettingValue(db, "speedtest_domain", "")); speedDom != "" && hasInboundForDomain(inbounds, speedDom) {
-			return info, NewValidationError("测速域名 " + speedDom + " 与节点域名相同：stream SNI 模式下一个域名只能去一个地方，请给测速用单独的域名")
-		}
-	}
-
-	standalone := make(map[string]nginx.EndpointProxySpec)
-	configDir := nginxGen.ConfigDir()
-	if configDir == "" {
-		configDir = "/etc/nginx/conf.d"
-	}
-
-	resolveStandalone := func(targetKey, domain, label string) (*models.Domain, bool, error) {
-		if hasInboundForDomain(inbounds, domain) {
-			return nil, false, NewValidationError(label + " " + domain + " 与节点域名相同：stream SNI 模式下一个域名只能去一个地方，请给" + label + "用单独的域名")
-		}
-		// A certificate record picked in the UI (persisted on enable) is
-		// authoritative: validate and use exactly that record instead of
-		// re-matching by name, which could pick a different record than
-		// the one the UI showed as matched. No fallback to name matching
-		// when a picked record no longer validates.
-		var certDom *models.Domain
-		var reason string
-		var err error
-		if pickedID := strings.TrimSpace(models.GetSettingValue(db, targetKey+"_cert_domain_id", "")); pickedID != "" {
-			certDom, reason, err = resolveCertDomainByID(db, pickedID, domain)
-		} else {
-			certDom, reason, err = findMatchingDomainCert(db, domain)
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		if certDom == nil {
-			msg := "未找到匹配" + label + " " + domain + " 的有效 TLS 证书：" + reason
-			if strictTarget == targetKey {
-				return nil, false, NewValidationError(msg)
-			}
-			applogger.Warn("%s", msg)
-			return nil, false, nil
-		}
-		return certDom, false, nil
-	}
-
-	subDomain := models.GetSubDomain(db)
-	subPath := models.GetSubPath(db)
-	if models.GetSubNginxEnabled(db) && subDomain != "" {
-		certDom, _, err := resolveStandalone("sub", subDomain, "订阅域名")
-		if err != nil {
-			return info, err
-		}
-		if certDom != nil {
-			info.SubMatchedCert = certDom.Domain
-			k := strings.ToLower(subDomain)
-			spec := standalone[k]
-			spec.Domain = subDomain
-			spec.CertPath = certDom.CertPath
-			spec.KeyPath = certDom.KeyPath
-			spec.SubPath = subPath
-			standalone[k] = spec
-		}
-	}
-
-	apiDomain := models.GetAPIDomain(db)
-	if models.GetAPINginxEnabled(db) && apiDomain != "" {
-		certDom, _, err := resolveStandalone("api", apiDomain, "API 域名")
-		if err != nil {
-			return info, err
-		}
-		if certDom != nil {
-			info.APIMatchedCert = certDom.Domain
-			k := strings.ToLower(apiDomain)
-			spec := standalone[k]
-			spec.Domain = apiDomain
-			spec.CertPath = certDom.CertPath
-			spec.KeyPath = certDom.KeyPath
-			spec.ExposeAPI = true
-			standalone[k] = spec
-		}
-	}
-
-	// Stream prerequisite first, before writing anything: if stream_dir
-	// is missing/unwritable the enable must fail here, not after the
-	// 8443 http config was updated with no SNI route pointing at it.
-	// (Certificate resolution above runs earlier, so a cert 400 still
-	// reports as a cert problem and likewise writes nothing.)
-	if err := nginxGen.ValidateStreamDir(); err != nil {
-		return info, NewSystemCommandError(err.Error(), err)
-	}
-	info.StreamConfigPath = nginxGen.StreamConfigPath()
-
-	written, err := nginxGen.SyncEndpointProxies(standalone)
-	if err != nil {
-		return info, NewSystemCommandError("生成端点 Nginx 配置失败: "+err.Error(), err)
-	}
-	if subDomain != "" {
-		if p, ok := written[strings.ToLower(subDomain)]; ok {
-			info.SubConfigPath = p
-		}
-	}
-	if apiDomain != "" {
-		if p, ok := written[strings.ToLower(apiDomain)]; ok {
-			info.APIConfigPath = p
-		}
-	}
-
-	// Stream SNI file: node domains -> xray TCP ports, HTTP endpoints ->
-	// internal 127.0.0.1:8443. Regenerated on every sync, so adding an
-	// inbound in the panel needs no hand-edit of nginx.conf.
-	if err := nginxGen.SyncStreamConfig(); err != nil {
-		return info, NewSystemCommandError("生成 Nginx stream 配置失败: "+err.Error(), err)
-	}
-	info.Warnings = append(info.Warnings, nginxGen.LastStreamWarnings()...)
-	// Drop the old per-domain http 443 files for node inbounds; a leftover
-	// http server on 443 would conflict with the stream listener.
-	keepDomains := make([]string, 0, len(standalone))
-	for dom := range standalone {
-		keepDomains = append(keepDomains, dom)
-	}
-	if err := nginxGen.RemoveLegacyInboundHTTPConfigs(inbounds, keepDomains); err != nil {
-		return info, NewSystemCommandError("清理旧节点 Nginx HTTP 配置失败: "+err.Error(), err)
-	}
-
-	if err := nginxGen.TestConfig(); err != nil {
-		return info, NewSystemCommandError("Nginx 配置校验失败 (nginx -t): "+err.Error(), err)
-	}
-	if warn := nginxGen.StreamIncludeWarning(); warn != "" {
-		applogger.Warn("%s", warn)
-		info.Warnings = append(info.Warnings, warn)
-	}
-	if reload {
-		if err := nginxGen.Reload(); err != nil {
-			applogger.Warn("Failed to reload Nginx: %v", err)
-		} else {
-			applogger.Info("Nginx reloaded successfully")
-		}
-	}
-	return info, nil
-}
-
-func hasInboundForDomain(inbounds []models.Inbound, targetDomain string) bool {
-	for _, inb := range inbounds {
-		if inb.Domain == nil {
-			continue
-		}
-		effective := inb.Domain.Domain
-		if inb.ActualDomain != "" {
-			effective = inb.ActualDomain
-		}
-		if strings.EqualFold(effective, targetDomain) {
-			return true
-		}
-	}
-	return false
+	_, err := syncManagedNginx(s.db, s.nginxGen, true, "")
+	return err
 }
 
 func (s *SystemService) GetXrayStatus() *dto.XrayStatusResponse {
@@ -541,8 +416,16 @@ func (s *SystemService) RestartXray() (*dto.XrayRestartResponse, error) {
 	}, nil
 }
 
-// GenerateXrayConfig generates pure Server-mode Xray JSON configuration from DB state.
+// GenerateXrayConfig generates pure Server-mode Xray JSON configuration
+// from DB state, for the configured front mode.
 func (s *SystemService) GenerateXrayConfig() (*xray.Config, []byte, error) {
+	return s.generateXrayConfigForMode(models.GetFrontMode(s.db))
+}
+
+// generateXrayConfigForMode generates the Xray config as it would look
+// under the given front mode, without changing the stored setting
+// (front-mode switch transaction / precheck).
+func (s *SystemService) generateXrayConfigForMode(mode models.FrontMode) (*xray.Config, []byte, error) {
 	var users []models.User
 	var inbounds []models.Inbound
 	var outbounds []models.Outbound
@@ -561,6 +444,27 @@ func (s *SystemService) GenerateXrayConfig() (*xray.Config, []byte, error) {
 		return nil, nil, NewInternalError("Failed to load routing rules for Xray config", err)
 	}
 
+	// Http front mode: a bound inbound whose domain record carries no
+	// certificate paths may still be covered by a matching (wildcard)
+	// record, which nginx will use; enrich the copy so generation
+	// does not reject it for the wrong reason. No match leaves the
+	// paths empty and the generator errors with the nginx-side
+	// certificate wording.
+	if mode == models.FrontModeHTTP {
+		for i := range inbounds {
+			d := inbounds[i].Domain
+			if d == nil || (strings.TrimSpace(d.CertPath) != "" && strings.TrimSpace(d.KeyPath) != "") {
+				continue
+			}
+			if certDom, _, err := findMatchingDomainCert(s.db, inboundEffectiveDomain(inbounds[i])); err == nil && certDom != nil {
+				copied := *d
+				copied.CertPath = certDom.CertPath
+				copied.KeyPath = certDom.KeyPath
+				inbounds[i].Domain = &copied
+			}
+		}
+	}
+
 	apiPort := config.DefaultAPIPort
 	if s.cfg != nil && s.cfg.Xray.APIPort > 0 {
 		apiPort = s.cfg.Xray.APIPort
@@ -576,7 +480,8 @@ func (s *SystemService) GenerateXrayConfig() (*xray.Config, []byte, error) {
 		SetEnableTrafficStats(models.GetEnableTrafficStats(s.db)).
 		SetEnableSniffing(models.GetEnableSniffing(s.db)).
 		SetDirectDomainStrategy(models.GetDirectDomainStrategy(s.db)).
-		SetCNIPFallback(models.GetCNIPFallback(s.db))
+		SetCNIPFallback(models.GetCNIPFallback(s.db)).
+		SetFrontMode(mode)
 
 	cfgObj, err := gen.Generate()
 	if err != nil {
@@ -614,7 +519,9 @@ func (s *SystemService) GetXrayConfigPreview() (*dto.XrayConfigResponse, error) 
 		CurrentHash: currentHash,
 		AppliedHash: appliedHash,
 		// applied 为空且 current 非空时也算 dirty（从未成功应用过）。
-		Dirty: currentHash != appliedHash,
+		// front_mode 与已应用模式不一致也算 dirty：即使没有绑域名
+		// 入站、xray 配置哈希不变，nginx 文件集也必须切换。
+		Dirty: currentHash != appliedHash || GetAppliedFrontMode(s.db) != models.GetFrontMode(s.db),
 	}, nil
 }
 
@@ -648,6 +555,26 @@ func SetAppliedConfigHash(db *gorm.DB, hash string) error {
 		return NewInternalError("Failed to create setting "+appliedConfigHashKey, err)
 	}
 	return nil
+}
+
+// appliedFrontModeKey records the front mode of the last successful
+// apply/switch. Absent means stream (the pre-front_mode behaviour).
+const appliedFrontModeKey = "xray_applied_front_mode"
+
+// GetAppliedFrontMode returns the front mode last successfully
+// applied to nginx + xray.
+func GetAppliedFrontMode(db *gorm.DB) models.FrontMode {
+	mode, ok := models.NormalizeFrontMode(models.GetSettingValue(db, appliedFrontModeKey, ""))
+	if !ok {
+		return models.FrontModeStream
+	}
+	return mode
+}
+
+// SetAppliedFrontMode records mode as the last successfully applied
+// front mode. Only call after nginx and xray both run the new mode.
+func SetAppliedFrontMode(db *gorm.DB, mode models.FrontMode) error {
+	return upsertSettingKV(db, appliedFrontModeKey, string(mode))
 }
 
 // sha256Hex returns the lowercase hex SHA256 of data.
@@ -728,6 +655,47 @@ func maskClientID(v interface{}) interface{} {
 	return string(r[:8]) + "****"
 }
 
+// xrayPaths returns the configured xray config and binary paths.
+func (s *SystemService) xrayPaths() (configPath, binaryPath string) {
+	configPath = "/usr/local/etc/xray/config.json"
+	binaryPath = "/usr/local/bin/xray"
+	if s.cfg != nil {
+		if s.cfg.Xray.ConfigPath != "" {
+			configPath = s.cfg.Xray.ConfigPath
+		}
+		if s.cfg.Xray.BinaryPath != "" {
+			binaryPath = s.cfg.Xray.BinaryPath
+		}
+	}
+	return configPath, binaryPath
+}
+
+// validateXrayConfigJSON runs `xray run -test` against a temp copy in
+// the dedicated test_config_dir (never the live config dir).
+func (s *SystemService) validateXrayConfigJSON(binaryPath string, configJSON []byte) error {
+	testConfigDir := resolveXrayTestConfigDir(s.cfg)
+	tmpPath, err := writeTempXrayFile(testConfigDir, "validate-*.json", configJSON, 0644)
+	if err != nil {
+		return NewSystemCommandError("Failed to prepare temp Xray test config: "+err.Error(), err)
+	}
+	defer os.Remove(tmpPath)
+
+	cmd := exec.Command(binaryPath, "run", "-test", "-format", "json", "-c", tmpPath)
+	if s.cfg != nil && strings.TrimSpace(s.cfg.Xray.AssetsPath) != "" {
+		cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+strings.TrimSpace(s.cfg.Xray.AssetsPath))
+	}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		errMsg := strings.TrimSpace(string(output))
+		if len(errMsg) > 500 {
+			errMsg = errMsg[:500] + "..."
+		}
+		return NewXrayValidationError("配置校验失败，服务未重启: "+errMsg, map[string]interface{}{
+			"xray_output": errMsg,
+		})
+	}
+	return nil
+}
+
 // ApplyXrayConfig generates the Xray config from DB state and applies it on
 // demand: if the generated config is identical to both the on-disk file and
 // the last successfully applied config (and force is false), nothing is written
@@ -741,16 +709,7 @@ func (s *SystemService) ApplyXrayConfig(req ...dto.XrayApplyRequest) (*dto.XrayA
 		return nil, err
 	}
 
-	configPath := "/usr/local/etc/xray/config.json"
-	binaryPath := "/usr/local/bin/xray"
-	if s.cfg != nil {
-		if s.cfg.Xray.ConfigPath != "" {
-			configPath = s.cfg.Xray.ConfigPath
-		}
-		if s.cfg.Xray.BinaryPath != "" {
-			binaryPath = s.cfg.Xray.BinaryPath
-		}
-	}
+	configPath, binaryPath := s.xrayPaths()
 
 	currentHash := sha256Hex(configJSON)
 	appliedHash := GetAppliedConfigHash(s.db)
@@ -760,7 +719,8 @@ func (s *SystemService) ApplyXrayConfig(req ...dto.XrayApplyRequest) (*dto.XrayA
 	// 环节失败，磁盘已是新配置但 xray 仍跑着旧配置，此时必须重试重启，
 	// 不能直接返回 unchanged。开启 force 时跳过脏检查，强制写盘、重启 xray 并全量同步 nginx。
 	if !force {
-		if disk, err := os.ReadFile(configPath); err == nil && sha256Hex(disk) == currentHash && appliedHash == currentHash {
+		if disk, err := os.ReadFile(configPath); err == nil && sha256Hex(disk) == currentHash && appliedHash == currentHash &&
+			GetAppliedFrontMode(s.db) == models.GetFrontMode(s.db) {
 			return &dto.XrayApplyResponse{
 				Applied:   false,
 				Method:    "unchanged",
@@ -771,27 +731,8 @@ func (s *SystemService) ApplyXrayConfig(req ...dto.XrayApplyRequest) (*dto.XrayA
 		}
 	}
 
-	testConfigDir := resolveXrayTestConfigDir(s.cfg)
-	// 先测后写：测试配置写入独立的 test_config_dir（避免污染正式配置目录 /usr/local/etc/xray），
-	// 且以 .json 结尾 + 显式传 -format json；校验通过后再原子更新正式 config.json。
-	tmpPath, err := writeTempXrayFile(testConfigDir, "validate-*.json", configJSON, 0644)
-	if err != nil {
-		return nil, NewSystemCommandError("Failed to prepare temp Xray test config: "+err.Error(), err)
-	}
-	defer os.Remove(tmpPath)
-
-	cmd := exec.Command(binaryPath, "run", "-test", "-format", "json", "-c", tmpPath)
-	if s.cfg != nil && strings.TrimSpace(s.cfg.Xray.AssetsPath) != "" {
-		cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+strings.TrimSpace(s.cfg.Xray.AssetsPath))
-	}
-	if output, err := cmd.CombinedOutput(); err != nil {
-		errMsg := strings.TrimSpace(string(output))
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500] + "..."
-		}
-		return nil, NewXrayValidationError("配置校验失败，服务未重启: "+errMsg, map[string]interface{}{
-			"xray_output": errMsg,
-		})
+	if err := s.validateXrayConfigJSON(binaryPath, configJSON); err != nil {
+		return nil, err
 	}
 
 	// 校验通过：保留一份 config.json.bak，并在目标目录内通过非 .json 暂存文件原子替换正式 config.json，
@@ -827,10 +768,15 @@ func (s *SystemService) ApplyXrayConfig(req ...dto.XrayApplyRequest) (*dto.XrayA
 		}
 	}
 
-	// 只有整条链路成功才记录已应用哈希；失败的应用不更新该哈希。
+	// 只有整条链路成功才记录已应用哈希与已应用 front_mode；失败的
+	// 应用不更新，脏检查会保持 dirty 以便重试。
 	if err := SetAppliedConfigHash(s.db, currentHash); err != nil {
 		warnings = append(warnings, "已应用哈希记录失败: "+err.Error())
 		applogger.Warn("Failed to record applied Xray config hash: %v", err)
+	}
+	if err := SetAppliedFrontMode(s.db, models.GetFrontMode(s.db)); err != nil {
+		warnings = append(warnings, "已应用 front_mode 记录失败: "+err.Error())
+		applogger.Warn("Failed to record applied front mode: %v", err)
 	}
 
 	method := "restart"

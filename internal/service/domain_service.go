@@ -426,6 +426,10 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 	if wantWildcard {
 		issueArgs = append(issueArgs, "-d", "*."+baseDomain)
 	}
+	// Certificate renewal reload: in http front mode nginx holds the
+	// node certificates, so reloading nginx is sufficient. In stream
+	// mode xray holds them and additionally needs an Apply/restart to
+	// pick up a renewed certificate (documented in README).
 	reloadCmd := "systemctl reload nginx"
 	if s.cfg != nil && s.cfg.Nginx.ReloadCmd != "" {
 		reloadCmd = s.cfg.Nginx.ReloadCmd
