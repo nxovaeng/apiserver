@@ -722,3 +722,77 @@ func TestFrontModeSwitchRepairsDiskDrift(t *testing.T) {
 		t.Fatalf("no-op must not restart xray, restarts=%d", xrayRestarts)
 	}
 }
+
+// Regression (2026-12-16, mirror of TestFrontModeSwitchRepairsDiskDrift):
+// configured/applied mode already http but the on-disk xray config
+// still has the stream TLS shape. Switching to http must repair
+// (regenerate plaintext, write, restart) instead of no-oping.
+func TestFrontModeSwitchRepairsDiskDriftHTTP(t *testing.T) {
+	svc, _, cfg, _, _ := setupSwitchEnv(t)
+	xrayRestarts := 0
+	restartXrayService = func() error { xrayRestarts++; return nil }
+
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil || !resp.Applied {
+		t.Fatalf("switch to http: %+v err=%v", resp, err)
+	}
+	// Drift: disk config reverts to the stream TLS shape.
+	_, streamJSON, err := svc.generateXrayConfigForMode(models.FrontModeStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Xray.ConfigPath, streamJSON, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err = svc.SwitchFrontMode("http")
+	if err != nil || !resp.Applied || resp.RolledBack {
+		t.Fatalf("drift repair switch must apply: %+v err=%v", resp, err)
+	}
+	raw, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"security": "none"`) || strings.Contains(string(raw), "tlsSettings") {
+		t.Fatalf("drifted config must be rewritten to plaintext shape:\n%s", raw)
+	}
+	if xrayRestarts != 2 {
+		t.Fatalf("xray restarts = %d, want 2 (switch + drift repair)", xrayRestarts)
+	}
+
+	// Now in sync: a second switch is a true no-op.
+	resp, err = svc.SwitchFrontMode("http")
+	if err != nil || resp.Applied || resp.RolledBack {
+		t.Fatalf("in-sync switch must no-op: %+v err=%v", resp, err)
+	}
+	if xrayRestarts != 2 {
+		t.Fatalf("no-op must not restart xray, restarts=%d", xrayRestarts)
+	}
+}
+
+// The generation self-check must reject a config whose inbound
+// security shape disagrees with the target mode in both directions,
+// and accept the matching shape in both directions.
+func TestVerifyXrayConfigForModeBidirectional(t *testing.T) {
+	svc, _, _, _, _ := setupSwitchEnv(t)
+	streamCfg, _, err := svc.generateXrayConfigForMode(models.FrontModeStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpCfg, _, err := svc.generateXrayConfigForMode(models.FrontModeHTTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.verifyXrayConfigForMode(streamCfg, models.FrontModeStream); err != nil {
+		t.Fatalf("stream config must pass stream check: %v", err)
+	}
+	if err := svc.verifyXrayConfigForMode(httpCfg, models.FrontModeHTTP); err != nil {
+		t.Fatalf("http config must pass http check: %v", err)
+	}
+	if err := svc.verifyXrayConfigForMode(httpCfg, models.FrontModeStream); err == nil {
+		t.Fatal("plaintext config must be rejected for stream target")
+	}
+	if err := svc.verifyXrayConfigForMode(streamCfg, models.FrontModeHTTP); err == nil {
+		t.Fatal("TLS config must be rejected for http target")
+	}
+}
