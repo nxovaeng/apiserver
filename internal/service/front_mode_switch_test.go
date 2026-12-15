@@ -796,3 +796,110 @@ func TestVerifyXrayConfigForModeBidirectional(t *testing.T) {
 		t.Fatal("TLS config must be rejected for http target")
 	}
 }
+
+// Regression (2026-12-16): Apply / force-apply must repair mode vs
+// disk drift, not report unchanged. Stream mode with the http
+// plaintext shape on disk: even though the recorded applied hash
+// already equals the generated stream config, Apply must rewrite
+// the file to the TLS shape and restart xray. A second Apply is a
+// true unchanged (no restart).
+func TestApplyRepairsStreamDiskDrift(t *testing.T) {
+	svc, db, cfg, _, _ := setupSwitchEnv(t)
+	_, streamJSON, err := svc.generateXrayConfigForMode(models.FrontModeStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, httpJSON, err := svc.generateXrayConfigForMode(models.FrontModeHTTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Xray.ConfigPath, httpJSON, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Records claim stream is fully applied; only the disk drifted.
+	if err := SetAppliedConfigHash(db, sha256Hex(streamJSON)); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := svc.GetXrayConfigPreview()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !preview.Dirty {
+		t.Fatal("preview must report dirty when disk config drifted from generated")
+	}
+	xrayRestarts := 0
+	restartXrayService = func() error { xrayRestarts++; return nil }
+
+	res, err := svc.ApplyXrayConfig(dto.XrayApplyRequest{Force: true})
+	if err != nil || !res.Applied || !res.Changed || res.Method != "force_restart" {
+		t.Fatalf("force apply must repair drift: %+v err=%v", res, err)
+	}
+	raw, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"security": "tls"`) || strings.Contains(string(raw), `"security": "none"`) {
+		t.Fatalf("force apply must rewrite disk to TLS shape:\n%s", raw)
+	}
+	if xrayRestarts != 1 {
+		t.Fatalf("xray restarts = %d, want 1", xrayRestarts)
+	}
+
+	res, err = svc.ApplyXrayConfig()
+	if err != nil || res.Applied || res.Changed || res.Method != "unchanged" {
+		t.Fatalf("in-sync apply must be unchanged: %+v err=%v", res, err)
+	}
+	if xrayRestarts != 1 {
+		t.Fatalf("unchanged apply must not restart xray, restarts=%d", xrayRestarts)
+	}
+}
+
+// Mirror: http mode with the stream TLS shape on disk. Plain Apply
+// (no force) must rewrite to plaintext and restart; a second Apply
+// is a true unchanged.
+func TestApplyRepairsHTTPDiskDrift(t *testing.T) {
+	svc, _, cfg, _, _ := setupSwitchEnv(t)
+	xrayRestarts := 0
+	restartXrayService = func() error { xrayRestarts++; return nil }
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil || !resp.Applied {
+		t.Fatalf("switch to http: %+v err=%v", resp, err)
+	}
+	_, streamJSON, err := svc.generateXrayConfigForMode(models.FrontModeStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Xray.ConfigPath, streamJSON, 0644); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := svc.GetXrayConfigPreview()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !preview.Dirty {
+		t.Fatal("preview must report dirty when disk config drifted from generated")
+	}
+
+	res, err := svc.ApplyXrayConfig()
+	if err != nil || !res.Applied || !res.Changed {
+		t.Fatalf("apply must repair drift: %+v err=%v", res, err)
+	}
+	raw, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"security": "none"`) || strings.Contains(string(raw), "tlsSettings") {
+		t.Fatalf("apply must rewrite disk to plaintext shape:\n%s", raw)
+	}
+	if xrayRestarts != 2 {
+		t.Fatalf("xray restarts = %d, want 2 (switch + apply repair)", xrayRestarts)
+	}
+
+	res, err = svc.ApplyXrayConfig()
+	if err != nil || res.Applied || res.Changed || res.Method != "unchanged" {
+		t.Fatalf("in-sync apply must be unchanged: %+v err=%v", res, err)
+	}
+	if xrayRestarts != 2 {
+		t.Fatalf("unchanged apply must not restart xray, restarts=%d", xrayRestarts)
+	}
+}
