@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -514,7 +515,13 @@ func (g *ConfigGenerator) probeGRPCPass() grpcProbeResult {
 		loadLines.WriteString("load_module " + arg + ";\n")
 	}
 
-	probeConf := loadLines.String() + `events {}
+	// pid/error_log live in the probe config itself (staging dir),
+	// not in a -g injection — same single-source rule as the staged
+	// candidate in fileset.go, so no duplicate singleton directive.
+	probeConf := loadLines.String() +
+		"pid " + strconv.Quote(filepath.Join(staging, "nginx.pid")) + ";\n" +
+		"error_log " + strconv.Quote(filepath.Join(staging, "error.log")) + ";\n" +
+		`events {}
 http {
     access_log off;
     server {
@@ -530,23 +537,12 @@ http {
 		return grpcProbeResult{state: probeInconclusive, detail: "写入探测配置失败: " + err.Error()}
 	}
 
-	args := append([]string{}, parts[1:]...)
-	hasT, hasC, hasG, hasP := false, false, false, false
+	args := stagedTestArgs(parts, probePath)
+	hasT, hasP := false, false
 	for i, arg := range args {
 		switch arg {
 		case "-t":
 			hasT = true
-		case "-c":
-			hasC = true
-			if i+1 < len(args) {
-				args[i+1] = probePath
-			}
-		case "-g":
-			hasG = true
-			if i+1 < len(args) {
-				args[i+1] = "pid " + filepath.Join(staging, "nginx.pid") +
-					"; error_log " + filepath.Join(staging, "error.log") + ";"
-			}
 		case "-p":
 			hasP = true
 			if i+1 < len(args) {
@@ -557,15 +553,8 @@ http {
 	if !hasT {
 		args = append([]string{"-t"}, args...)
 	}
-	if !hasC {
-		args = append(args, "-c", probePath)
-	}
 	if !hasP {
 		args = append(args, "-p", staging)
-	}
-	if !hasG {
-		args = append(args, "-g", "pid "+filepath.Join(staging, "nginx.pid")+
-			"; error_log "+filepath.Join(staging, "error.log")+";")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

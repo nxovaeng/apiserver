@@ -116,6 +116,7 @@ type nginxNode struct {
 	block      bool
 	line       int
 	start      int
+	end        int // offset just past ';' (directives) or '}' (blocks)
 	openBrace  int // offset of '{', -1 for directives
 	closeBrace int // offset of '}', -1 for directives
 }
@@ -248,6 +249,7 @@ func parseNginxNodes(toks []nginxToken, pos int, top bool) ([]*nginxNode, int, e
 		}
 		switch toks[pos].kind {
 		case ';':
+			node.end = toks[pos].end
 			pos++
 			nodes = append(nodes, node)
 		case '{':
@@ -263,6 +265,7 @@ func parseNginxNodes(toks []nginxToken, pos int, top bool) ([]*nginxNode, int, e
 			}
 			node.children = children
 			node.closeBrace = toks[next-1].start
+			node.end = toks[next-1].end
 			pos = next
 			nodes = append(nodes, node)
 		case '}':
@@ -745,6 +748,9 @@ func (g *ConfigGenerator) PreviewStreamInclude() StreamIncludePreview {
 // resolve exactly as they will after the atomic rename; no -p/-g
 // prefix override is wanted, since that would change the semantics of
 // prefix-relative paths (root, logs) versus the production reload.
+// stagedTestArgs still strips pid/error_log from a user-supplied -g:
+// the candidate carries the live top-level pid, and a second one via
+// -g is a duplicate singleton directive.
 func (g *ConfigGenerator) testMainConfigFile(path string) error {
 	if g.streamIncludeTestFunc != nil {
 		return g.streamIncludeTestFunc(path)
@@ -754,17 +760,7 @@ func (g *ConfigGenerator) testMainConfigFile(path string) error {
 		return nil
 	}
 	parts := strings.Fields(testCmd)
-	args := append([]string{}, parts[1:]...)
-	replaced := false
-	for i, arg := range args {
-		if arg == "-c" && i+1 < len(args) {
-			args[i+1] = path
-			replaced = true
-		}
-	}
-	if !replaced {
-		args = append(args, "-c", path)
-	}
+	args := stagedTestArgs(parts, path)
 	if _, err := exec.LookPath(parts[0]); err != nil {
 		return fmt.Errorf("未找到 %s 命令，无法校验候选配置: %w", parts[0], err)
 	}

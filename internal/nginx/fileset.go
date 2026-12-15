@@ -250,7 +250,7 @@ func (g *ConfigGenerator) ValidateFileSet(files map[string]string, deletes []str
 		}
 	}
 
-	candidate, err := g.stagedMainConfig(stageConf, stageStream)
+	candidate, err := g.stagedMainConfig(stageConf, stageStream, staging)
 	if err != nil {
 		return err
 	}
@@ -259,25 +259,13 @@ func (g *ConfigGenerator) ValidateFileSet(files map[string]string, deletes []str
 		return err
 	}
 
+	// No -g pid/error_log injection: the staged copy already carries
+	// top-level pid/error_log rewritten into the staging dir (see
+	// stagedMainConfig). Injecting them via -g duplicates the
+	// singleton pid directive every distro nginx.conf ships
+	// (Ubuntu: `pid /run/nginx.pid;`), which nginx -t rejects.
 	parts := strings.Fields(strings.TrimSpace(g.testCmd))
-	args := append([]string{}, parts[1:]...)
-	replaced := false
-	hasG := false
-	for i, arg := range args {
-		if arg == "-c" && i+1 < len(args) {
-			args[i+1] = candidatePath
-			replaced = true
-		}
-		if arg == "-g" {
-			hasG = true
-		}
-	}
-	if !replaced {
-		args = append(args, "-c", candidatePath)
-	}
-	if !hasG {
-		args = append(args, "-g", "pid "+filepath.Join(staging, "nginx.pid")+"; error_log "+filepath.Join(staging, "error.log")+";")
-	}
+	args := stagedTestArgs(parts, candidatePath)
 	if _, err := exec.LookPath(parts[0]); err != nil {
 		return fmt.Errorf("未找到 %s 命令，无法校验候选配置: %w", parts[0], err)
 	}
@@ -288,16 +276,78 @@ func (g *ConfigGenerator) ValidateFileSet(files map[string]string, deletes []str
 	return nil
 }
 
+// stagedTestArgs builds the argv for validating a staged candidate
+// config: the user's test command with -c pointed at the candidate
+// and any pid/error_log directives stripped from a user-supplied -g.
+// The candidate itself carries exactly one top-level pid/error_log
+// (rewritten into the staging dir, or the live values for the
+// same-directory stream-include candidate), so a -g copy would be a
+// duplicate singleton directive. Other -g directives pass through.
+func stagedTestArgs(parts []string, candidatePath string) []string {
+	if len(parts) == 0 {
+		return nil
+	}
+	var args []string
+	replaced := false
+	for i := 1; i < len(parts); i++ {
+		switch parts[i] {
+		case "-c":
+			if i+1 < len(parts) {
+				args = append(args, "-c", candidatePath)
+				i++
+				replaced = true
+			}
+		case "-g":
+			if i+1 < len(parts) {
+				if kept := stripGlobalPidErrorLog(parts[i+1]); kept != "" {
+					args = append(args, "-g", kept)
+				}
+				i++
+			}
+		default:
+			args = append(args, parts[i])
+		}
+	}
+	if !replaced {
+		args = append(args, "-c", candidatePath)
+	}
+	return args
+}
+
+// stripGlobalPidErrorLog removes pid/error_log directives from a -g
+// value, keeping the rest verbatim. Unparseable values are returned
+// unchanged so nginx reports the real problem.
+func stripGlobalPidErrorLog(value string) string {
+	nodes, err := parseNginxConfig(value)
+	if err != nil {
+		return value
+	}
+	var kept []string
+	for _, node := range nodes {
+		if node.name == "pid" || node.name == "error_log" {
+			continue
+		}
+		kept = append(kept, value[node.start:node.end])
+	}
+	return strings.Join(kept, " ")
+}
+
 // stagedMainConfig builds the candidate main config: the real main
 // config with conf.d/stream.d includes rewritten to the staging
-// copies (inserting the includes when absent), or a synthetic main
-// config when the real one is unreadable.
-func (g *ConfigGenerator) stagedMainConfig(stageConf, stageStream string) (string, error) {
+// copies (inserting the includes when absent) and top-level
+// pid/error_log rewritten into the staging dir, or a synthetic main
+// config when the real one is unreadable. Rewriting in the copy —
+// instead of injecting via -g — keeps exactly one pid/error_log:
+// distro configs already ship both (Ubuntu nginx.conf line 4 is
+// `pid /run/nginx.pid;`), and pid is a singleton directive.
+func (g *ConfigGenerator) stagedMainConfig(stageConf, stageStream, staging string) (string, error) {
 	confInclude := "include " + strconv.Quote(filepath.Join(stageConf, "*.conf")) + ";"
 	streamInclude := "include " + strconv.Quote(filepath.Join(stageStream, "*.conf")) + ";"
+	pidLine := "pid " + strconv.Quote(filepath.Join(staging, "nginx.pid")) + ";\n"
+	errorLogLine := "error_log " + strconv.Quote(filepath.Join(staging, "error.log")) + ";\n"
 	raw, err := os.ReadFile(g.MainConfig())
 	if err != nil {
-		return "events {}\nhttp {\n    " + confInclude + "\n}\nstream {\n    " + streamInclude + "\n}\n", nil
+		return pidLine + errorLogLine + "events {}\nhttp {\n    " + confInclude + "\n}\nstream {\n    " + streamInclude + "\n}\n", nil
 	}
 	content := string(raw)
 	nodes, err := parseNginxConfig(content)
@@ -337,6 +387,43 @@ func (g *ConfigGenerator) stagedMainConfig(stageConf, stageStream string) (strin
 				edits = append(edits, edit{tok.start, tok.end, strconv.Quote(replace)})
 			}
 		}
+	}
+	// Top-level pid/error_log: rewrite the first occurrence's path
+	// into the staging dir, drop any duplicates (already invalid
+	// live, but the candidate must not fail on our account), and
+	// prepend whichever is absent so validation never touches the
+	// live pid file or error log. Only top level is touched —
+	// http/stream/server error_log stays as written, and comments
+	// or quoted strings mentioning pid are not directives.
+	seenPid, seenErrorLog := false, false
+	for _, top := range nodes {
+		if top.block || (top.name != "pid" && top.name != "error_log") {
+			continue
+		}
+		seen := &seenPid
+		target := filepath.Join(staging, "nginx.pid")
+		if top.name == "error_log" {
+			seen = &seenErrorLog
+			target = filepath.Join(staging, "error.log")
+		}
+		if *seen {
+			edits = append(edits, edit{top.start, top.end, ""})
+			continue
+		}
+		*seen = true
+		if len(top.argToks) > 0 {
+			tok := top.argToks[0]
+			edits = append(edits, edit{tok.start, tok.end, strconv.Quote(target)})
+		} else {
+			at := top.start + len(top.name)
+			edits = append(edits, edit{at, at, " " + strconv.Quote(target)})
+		}
+	}
+	if !seenPid {
+		edits = append(edits, edit{0, 0, pidLine})
+	}
+	if !seenErrorLog {
+		edits = append(edits, edit{0, 0, errorLogLine})
 	}
 	for _, top := range nodes {
 		if !top.block {
