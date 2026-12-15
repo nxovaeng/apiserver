@@ -690,27 +690,14 @@ func (g *ConfigGenerator) scanConfDServers() []httpServerInfo {
 	return out
 }
 
-// scanMainConfigServers parses http/stream/mail servers written
-// directly in the main nginx.conf, grouped by context.
+// scanMainConfigServers returns http/stream/mail servers reachable
+// from the main config, recursively expanding includes
+// (sites-enabled/*, conf.d/*.conf, stream.d/*.conf), grouped by
+// context. Managed files are excluded by the scanner.
 func (g *ConfigGenerator) scanMainConfigServers() map[string][]httpServerInfo {
 	out := map[string][]httpServerInfo{}
-	data, err := os.ReadFile(g.MainConfig())
-	if err != nil {
-		return out
-	}
-	nodes, err := parseNginxConfig(string(data))
-	if err != nil {
-		return out
-	}
-	for _, top := range nodes {
-		if !top.block || (top.name != "http" && top.name != "stream" && top.name != "mail") {
-			continue
-		}
-		for _, srv := range top.children {
-			if srv.block && srv.name == "server" {
-				out[top.name] = append(out[top.name], serverInfoFromNode(srv, g.MainConfig(), true))
-			}
-		}
+	for _, srv := range g.scanMainConfigIncludes().servers {
+		out[srv.context] = append(out[srv.context], srv.info)
 	}
 	return out
 }
@@ -747,44 +734,80 @@ func (g *ConfigGenerator) ManualSameDomain443Conflicts(domains []string) []strin
 			}
 		}
 	}
-	scan(g.scanConfDServers())
-	scan(g.scanMainConfigServers()["http"])
+	seen := map[string]bool{}
+	dedupe := func(infos []httpServerInfo) []httpServerInfo {
+		var out []httpServerInfo
+		for _, info := range infos {
+			key := info.file + "|" + strings.Join(info.names, ",") + "|" + strings.Join(info.listen, ",")
+			if resolved, err := filepath.EvalSymlinks(info.file); err == nil {
+				key = resolved + "|" + strings.Join(info.names, ",") + "|" + strings.Join(info.listen, ",")
+			}
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, info)
+			}
+		}
+		return out
+	}
+	scan(dedupe(g.scanConfDServers()))
+	scan(dedupe(g.scanMainConfigServers()["http"]))
 	return conflicts
 }
 
 // Listen443Conflicts reports 443 listeners that collide with the
-// target front mode. The口径 inverts by mode: in stream mode any http
-// 443 server collides with the stream listener; in http mode http
-// 443 is the expected shape and a stream 443 server is the collision.
-// Managed conf.d files are excluded (the plan replaces them); manual
-// conf.d files, main-config servers, and unmanaged stream.d servers
-// are reported.
+// target front mode. See Listen443Scan.
 func (g *ConfigGenerator) Listen443Conflicts(mode models.FrontMode) []string {
-	var conflicts []string
-	main := g.scanMainConfigServers()
-	check := func(context string, infos []httpServerInfo) {
+	conflicts, _ := g.Listen443Scan(mode)
+	return conflicts
+}
+
+// Listen443Scan reports definite 443 conflicts for the target front
+// mode plus undecidable-scan warnings. The口径 inverts by mode: in
+// stream mode any http 443 server collides with the stream listener;
+// in http mode http 443 is the expected shape and a stream 443
+// server is the collision. The main config is scanned recursively
+// through its includes (sites-enabled/* included), so a manual site
+// is reported with file:line instead of an "未扫描" guess. Managed
+// files are excluded (the plan replaces them); manual conf.d and
+// unmanaged stream.d files not reachable via include are checked
+// too, deduped against the include scan.
+func (g *ConfigGenerator) Listen443Scan(mode models.FrontMode) (conflicts, warnings []string) {
+	conflicts, warnings = g.scanMainConfigIncludes().conflictsFor(mode)
+	seen := map[string]bool{}
+	for _, c := range conflicts {
+		seen[c] = true
+	}
+	add := func(context string, infos []httpServerInfo) {
 		for _, info := range infos {
 			for _, l := range info.listen {
 				if listenPort(strings.Fields(l)) != "443" {
 					continue
 				}
-				conflicts = append(conflicts, fmt.Sprintf("%s %s listen %s 占用 443，与 %s 前置模式冲突", context, info.file, l, mode))
+				msg := fmt.Sprintf("%s %s listen %s 占用 443，与 %s 前置模式冲突", context, info.file, l, mode)
+				// Dedupe against the include scan, which reports the
+				// same listener as file:line.
+				dup := false
+				for _, c := range conflicts {
+					if strings.HasPrefix(c, info.file+":") && strings.Contains(c, "listen "+l+" ") {
+						dup = true
+						break
+					}
+				}
+				if !dup && !seen[msg] {
+					seen[msg] = true
+					conflicts = append(conflicts, msg)
+				}
 			}
 		}
 	}
-	// Stream/mail 443 collides in both modes (stream mode: second
-	// stream listener; http mode: stream vs http on one socket).
-	check("主配置 stream server", main["stream"])
-	check("主配置 mail server", main["mail"])
 	if mode == models.FrontModeStream {
-		check("主配置 http server", main["http"])
 		var manual []httpServerInfo
 		for _, info := range g.scanConfDServers() {
 			if info.manual {
 				manual = append(manual, info)
 			}
 		}
-		check("手动 conf.d http server", manual)
+		add("手动 conf.d http server", manual)
 	}
 	// Unmanaged stream.d files with a 443 server collide in both modes.
 	if entries, err := os.ReadDir(g.streamDir); err == nil {
@@ -807,12 +830,12 @@ func (g *ConfigGenerator) Listen443Conflicts(mode models.FrontMode) []string {
 			}
 			for _, srv := range nodes {
 				if srv.block && srv.name == "server" {
-					check("stream.d 手动 server", []httpServerInfo{serverInfoFromNode(srv, path, true)})
+					add("stream.d 手动 server", []httpServerInfo{serverInfoFromNode(srv, path, true)})
 				}
 			}
 		}
 	}
-	return conflicts
+	return conflicts, warnings
 }
 
 // --- panel discovery ---------------------------------------------------

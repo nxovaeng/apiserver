@@ -47,6 +47,8 @@ type ConfigGenerator struct {
 	// lastStreamWarnings holds manual/auto route merge warnings from
 	// the most recent GenerateStreamConfig (see stream_manual.go).
 	lastStreamWarnings []string
+	// listen443Probe overrides the live 443 socket query (tests).
+	listen443Probe func() Listen443Probe
 }
 
 // NewGenerator creates a new Nginx config generator. mainConfig is

@@ -232,7 +232,7 @@ func TestStreamIncludeHTTP443ConflictRefused(t *testing.T) {
 	gen, mainConfig, _, _ := setupStreamIncludeGen(t, content)
 
 	st := gen.StreamIncludeStatus()
-	if st.Status != StreamIncludeConflict || len(st.Conflicts) != 1 || !strings.Contains(st.Conflicts[0], "http server") || !strings.Contains(st.Conflicts[0], "第 3 行") {
+	if st.Status != StreamIncludeConflict || len(st.Conflicts) != 1 || !strings.Contains(st.Conflicts[0], "http server") || !strings.Contains(st.Conflicts[0], "nginx.conf:3") {
 		t.Fatalf("status = %+v, want http 443 conflict at line 3", st)
 	}
 	preview := gen.PreviewStreamInclude()
@@ -256,7 +256,7 @@ func TestStreamIncludeNonManagedStream443Conflict(t *testing.T) {
 	gen, mainConfig, _, _ := setupStreamIncludeGen(t, content)
 
 	st := gen.StreamIncludeStatus()
-	if st.Status != StreamIncludeConflict || len(st.Conflicts) != 1 || !strings.Contains(st.Conflicts[0], "非受管 stream server") {
+	if st.Status != StreamIncludeConflict || len(st.Conflicts) != 1 || !strings.Contains(st.Conflicts[0], "nginx.conf:3 stream server") {
 		t.Fatalf("status = %+v, want non-managed stream 443 conflict", st)
 	}
 	if res := gen.ApplyStreamInclude(); res.Applied {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"xray-panel-server/internal/models"
 )
 
 // Managed stream include markers written into the main nginx.conf. The
@@ -446,19 +448,13 @@ func (g *ConfigGenerator) analyzeStreamInclude() streamIncludeAnalysis {
 		a.warnings = append(a.warnings, fmt.Sprintf("第 %d 行有受管标记 END 但缺少 BEGIN 标记", endLine))
 	}
 
-	var streamBlocks, httpBlocks, mailBlocks []*nginxNode
+	var streamBlocks, httpBlocks []*nginxNode
 	for _, n := range nodes {
 		switch {
 		case n.block && n.name == "stream":
 			streamBlocks = append(streamBlocks, n)
 		case n.block && n.name == "http":
 			httpBlocks = append(httpBlocks, n)
-		case n.block && n.name == "mail":
-			mailBlocks = append(mailBlocks, n)
-		case !n.block && n.name == "listen":
-			a.warnings = append(a.warnings, fmt.Sprintf("顶层第 %d 行有 listen 指令（不在 http/stream 块内），无法判断是否占用 443", n.line))
-		case !n.block && n.name == "include" && len(n.args) > 0 && g.equivalentStreamInclude(n.args[0]):
-			a.warnings = append(a.warnings, fmt.Sprintf("第 %d 行的 stream include 在 stream 块外，不会加载 stream 配置", n.line))
 		}
 	}
 	if len(streamBlocks) > 1 {
@@ -472,89 +468,20 @@ func (g *ConfigGenerator) analyzeStreamInclude() streamIncludeAnalysis {
 		a.warnings = append(a.warnings, "主配置有多个顶层 http 块，nginx 只允许一个，请人工核对")
 	}
 
-	// Equivalent include inside a top-level stream block = ready.
-	includeFound := false
-	for _, sb := range streamBlocks {
-		for _, child := range sb.children {
-			if child.block || child.name != "include" || len(child.args) == 0 {
-				continue
-			}
-			arg := child.args[0]
-			if strings.Contains(arg, "$") {
-				a.warnings = append(a.warnings, fmt.Sprintf("stream 块第 %d 行 include %s 含变量，无法判断是否加载受管 stream 文件", child.line, arg))
-				continue
-			}
-			if g.equivalentStreamInclude(arg) {
-				includeFound = true
-			} else {
-				a.warnings = append(a.warnings, fmt.Sprintf("stream 块第 %d 行 include %s 未扫描，其中若有 listen 443 的 stream server 会与 SNI 路由冲突（应用时以 nginx -t 兜底校验）", child.line, arg))
-			}
-		}
-		// Any stream server written directly in the main config is not
-		// ours (ours lives in stream_dir/xray-panel-stream.conf).
-		for _, child := range sb.children {
-			if !child.block || child.name != "server" {
-				continue
-			}
-			for _, d := range child.children {
-				if d.block || d.name != "listen" {
-					continue
-				}
-				if c, w := listen443Conflict(d, "非受管 stream server"); c != "" {
-					a.conflicts = append(a.conflicts, c)
-				} else if w != "" {
-					a.warnings = append(a.warnings, w)
-				}
-			}
-		}
+	// Recursive include scan: sites-enabled/*, conf.d/*.conf and
+	// stream.d/*.conf are expanded and any listen 443 is reported
+	// with file:line instead of an "未扫描" guess. Equivalent stream
+	// include inside a stream block = ready. Http front mode: http
+	// 443 is the expected shape, only stream/mail 443 collides.
+	scan := g.scanMainConfigIncludes()
+	includeFound := scan.streamIncludeFound
+	mode := models.FrontModeStream
+	if a.frontMode == "http" {
+		mode = models.FrontModeHTTP
 	}
-
-	for _, hb := range httpBlocks {
-		for _, child := range hb.children {
-			switch {
-			case child.block && child.name == "server":
-				for _, d := range child.children {
-					if d.block || d.name != "listen" {
-						continue
-					}
-					// Http front mode: http 443 is the expected shape,
-					// only a stream 443 server collides.
-					if a.frontMode == "http" {
-						continue
-					}
-					if c, w := listen443Conflict(d, "http server"); c != "" {
-						a.conflicts = append(a.conflicts, c)
-					} else if w != "" {
-						a.warnings = append(a.warnings, w)
-					}
-				}
-			case !child.block && child.name == "include" && len(child.args) > 0:
-				arg := child.args[0]
-				if g.equivalentStreamInclude(arg) {
-					a.warnings = append(a.warnings, fmt.Sprintf("http 块第 %d 行 include 了 stream 文件，在 http 上下文里不会生效", child.line))
-				} else if !knownParamIncludes[filepath.Base(arg)] {
-					a.warnings = append(a.warnings, fmt.Sprintf("http 块第 %d 行 include %s 未扫描，其中若有 listen 443 的 http server 会与 stream SNI 冲突（应用时以 nginx -t 兜底校验）", child.line, arg))
-				}
-			}
-		}
-	}
-	for _, mb := range mailBlocks {
-		for _, child := range mb.children {
-			if !child.block || child.name != "server" {
-				continue
-			}
-			for _, d := range child.children {
-				if d.block || d.name != "listen" {
-					continue
-				}
-				if c, w := listen443Conflict(d, "mail server"); c != "" {
-					a.conflicts = append(a.conflicts, c)
-				} else if w != "" {
-					a.warnings = append(a.warnings, w)
-				}
-			}
-		}
-	}
+	conflicts, warnings := scan.conflictsFor(mode)
+	a.conflicts = append(a.conflicts, conflicts...)
+	a.warnings = append(a.warnings, warnings...)
 
 	switch {
 	case len(a.conflicts) > 0:

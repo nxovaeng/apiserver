@@ -347,16 +347,26 @@ func (s *SystemService) precheckFrontModeLocked(target models.FrontMode) *dto.Fr
 	}
 
 	// --- 443 listener conflicts (mode-inverted) -------------------------
+	// Config scan expands includes recursively (sites-enabled/*
+	// included) and reports file:line; the live socket query then
+	// confirms who actually holds 443 right now. Current-mode nginx
+	// occupancy is expected and never reported as a conflict.
 	{
-		conflicts := nginxGen.Listen443Conflicts(target)
+		conflicts, scanWarnings := nginxGen.Listen443Scan(target)
 		if len(conflicts) > 0 {
 			add("listen_443_conflicts", "error",
-				"443 监听冲突（按 "+string(target)+" 模式口径）", conflicts...)
+				"443 监听冲突（按 "+string(target)+" 模式口径，含 include 递归扫描）", append(conflicts, scanWarnings...)...)
+		} else if len(scanWarnings) > 0 {
+			add("listen_443_conflicts", "warning",
+				"443 配置扫描未发现确定冲突，但有未确定项（应用时以 nginx -t 兜底校验）", scanWarnings...)
 		} else if target == models.FrontModeHTTP {
-			add("listen_443_conflicts", "ok", "443 口径：http server 持有 443，无 stream/mail 443 冲突（手动 http 443 站点可共存）")
+			add("listen_443_conflicts", "ok", "443 口径：http server 持有 443，无 stream/mail 443 冲突（手动 http 443 站点可共存，include 已递归扫描）")
 		} else {
-			add("listen_443_conflicts", "ok", "443 口径：stream server 独占 443，无手动 http 443 冲突")
+			add("listen_443_conflicts", "ok", "443 口径：stream server 独占 443，无手动 http 443 冲突（include 已递归扫描）")
 		}
+		probe := nginxGen.Probe443Listeners()
+		status, message, details := nginx.Assess443Listeners(probe, applied, target, !report.AlreadyInMode, conflicts, scanWarnings)
+		add("listen_443_live", status, message, details...)
 		if target == models.FrontModeStream {
 			if problem := nginxGen.StreamDirProblem(); problem != "" {
 				add("stream_dir", "error", problem)
