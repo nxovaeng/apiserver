@@ -20,7 +20,7 @@ type InboundConfig struct {
 
 // StreamSettings represents stream settings.
 type StreamSettings struct {
-	Network         string           `json:"network"`
+	Network         string           `json:"network,omitempty"`
 	Security        string           `json:"security,omitempty"`
 	TLSSettings     *TLSSettings     `json:"tlsSettings,omitempty"`
 	RealitySettings *RealitySettings `json:"realitySettings,omitempty"`
@@ -33,6 +33,10 @@ type StreamSettings struct {
 
 // SockoptSettings carries the subset of xray sockopt this panel emits.
 type SockoptSettings struct {
+	// DomainStrategy controls DNS resolution for outbound connections
+	// (AsIs/UseIP/UseIPv4/UseIPv6). It replaces the deprecated
+	// freedom.domainStrategy setting, which xray migrated here.
+	DomainStrategy string `json:"domainStrategy,omitempty"`
 	// TrustedXForwardedFor lists headers xray trusts for the real
 	// client IP behind a CDN (CF-Connecting-IP for Cloudflare).
 	// Honoured on ws/xhttp, and on grpc since xray-core v26.6.22.

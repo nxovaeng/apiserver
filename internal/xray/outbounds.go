@@ -25,11 +25,13 @@ func (g *Generator) generateOutbounds() []OutboundConfig {
 		strategy = "UseIPv4"
 	}
 
+	// domainStrategy lives in streamSettings.sockopt; the old
+	// freedom settings.domainStrategy is deprecated by xray-core.
 	outbounds = append(outbounds, OutboundConfig{
 		Tag:      "direct",
 		Protocol: "freedom",
-		Settings: map[string]interface{}{
-			"domainStrategy": strategy,
+		StreamSettings: &StreamSettings{
+			Sockopt: &SockoptSettings{DomainStrategy: strategy},
 		},
 	})
 
