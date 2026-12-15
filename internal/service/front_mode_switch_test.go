@@ -221,16 +221,101 @@ func TestFrontModePrecheckBlockers(t *testing.T) {
 	})
 
 	t.Run("grpc module missing", func(t *testing.T) {
+		// grpc is built in by default with http_v2 and absent from
+		// configure arguments; only an explicit
+		// --without-http_grpc_module is a true miss.
 		svc, _, _, _, nginxGen := setupSwitchEnv(t)
 		nginxGen.SetNginxVersionFunc(func() ([]byte, error) {
-			return []byte("nginx version: nginx/1.27.0\nconfigure arguments: --with-stream --with-stream_ssl_preread_module --with-http_v2_module"), nil
+			return []byte("nginx version: nginx/1.27.0\nconfigure arguments: --with-stream --with-stream_ssl_preread_module --with-http_v2_module --without-http_grpc_module"), nil
 		})
 		report, err := svc.PrecheckFrontMode("http")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if report.OK || checkByKey(t, report, "nginx_module").Status != "error" {
-			t.Fatalf("missing grpc module must block: %+v", report.Errors)
+		check := checkByKey(t, report, "nginx_module")
+		if report.OK || check.Status != "error" {
+			t.Fatalf("disabled grpc module must block: %+v", report.Errors)
+		}
+		if !strings.Contains(strings.Join(check.Details, "\n"), "apt install nginx") {
+			t.Fatalf("grpc guidance must point at apt install nginx: %v", check.Details)
+		}
+	})
+
+	t.Run("http v2 module missing", func(t *testing.T) {
+		svc, _, _, _, nginxGen := setupSwitchEnv(t)
+		nginxGen.SetNginxVersionFunc(func() ([]byte, error) {
+			return []byte("nginx version: nginx/1.27.0\nconfigure arguments: --with-stream --with-stream_ssl_preread_module"), nil
+		})
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := checkByKey(t, report, "nginx_module")
+		if report.OK || check.Status != "error" || !strings.Contains(check.Message, "http_v2_module") {
+			t.Fatalf("missing http_v2 must block http: %+v", check)
+		}
+	})
+
+	t.Run("stock ubuntu nginx passes both targets", func(t *testing.T) {
+		// Real Ubuntu nginx 1.28.3: http_v2 with no grpc token
+		// (grpc statically built in), --with-stream=dynamic with
+		// ssl_preread inside the dynamic stream module.
+		svc, _, cfg, tmpDir, nginxGen := setupSwitchEnv(t)
+		ubuntuVersion := "nginx version: nginx/1.28.3 (Ubuntu) built with OpenSSL 3.5.5 " +
+			"TLS SNI support enabled configure arguments: " +
+			"--with-cc-opt='-g -O2 -Werror=implicit-function-declaration -fPIC' " +
+			"--prefix=/usr/share/nginx --conf-path=/etc/nginx/nginx.conf " +
+			"--modules-path=/usr/lib/nginx/modules --with-compat --with-pcre-jit " +
+			"--with-http_ssl_module --with-http_v2_module --with-http_v3_module " +
+			"--with-stream_ssl_module --with-stream_ssl_preread_module --with-stream_realip_module " +
+			"--with-http_geoip_module=dynamic --with-mail=dynamic --with-stream=dynamic " +
+			"--with-stream_geoip_module=dynamic"
+		nginxGen.SetNginxVersionFunc(func() ([]byte, error) { return []byte(ubuntuVersion), nil })
+
+		report, err := svc.PrecheckFrontMode("http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !report.OK || checkByKey(t, report, "nginx_module").Status != "ok" {
+			t.Fatalf("stock Ubuntu nginx must pass http precheck: %+v", report.Errors)
+		}
+
+		// Dynamic stream without load_module: compiled but not
+		// loaded, with the libnginx-mod-stream hint.
+		report, err = svc.PrecheckFrontMode("stream")
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := checkByKey(t, report, "nginx_module")
+		if check.Status != "error" ||
+			!strings.Contains(strings.Join(check.Details, "\n"), "apt install libnginx-mod-stream") {
+			t.Fatalf("dynamic stream without load_module must flag not-loaded: %+v", check)
+		}
+
+		// Debian/Ubuntu shape: modules-enabled/*.conf included at
+		// the top of nginx.conf loads the stream module.
+		modulesDir := filepath.Join(tmpDir, "nginx", "modules-enabled")
+		if err := os.MkdirAll(modulesDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modulesDir, "50-mod-stream.conf"),
+			[]byte("load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mainRaw, err := os.ReadFile(cfg.Nginx.MainConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mainConf := "include " + filepath.Join(modulesDir, "*.conf") + ";\n" + string(mainRaw)
+		if err := os.WriteFile(cfg.Nginx.MainConfig, []byte(mainConf), 0644); err != nil {
+			t.Fatal(err)
+		}
+		report, err = svc.PrecheckFrontMode("stream")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check := checkByKey(t, report, "nginx_module"); check.Status != "ok" {
+			t.Fatalf("dynamic stream with load_module must pass stream precheck: %+v", check)
 		}
 	})
 

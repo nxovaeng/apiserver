@@ -367,30 +367,18 @@ func (s *SystemService) precheckFrontModeLocked(target models.FrontMode) *dto.Fr
 	}
 
 	// --- nginx modules ----------------------------------------------------
+	// Capability-based, not substring-based: grpc is built in by
+	// default with http_v2 and never listed separately in configure
+	// arguments, and a dynamic stream module needs load_module.
+	// See nginx.CheckFrontModeModules.
 	{
 		version, err := nginxGen.NginxVersion()
 		firstLine := strings.TrimSpace(strings.SplitN(version, "\n", 2)[0])
 		if err != nil && strings.TrimSpace(version) == "" {
 			add("nginx_module", "error", "无法运行 nginx -V 检测模块: "+err.Error())
-		} else if target == models.FrontModeHTTP {
-			var missing []string
-			if !strings.Contains(version, "http_grpc_module") {
-				missing = append(missing, "http_grpc_module（xhttp/grpc 的 grpc_pass 需要）")
-			}
-			if !strings.Contains(version, "http_v2_module") {
-				missing = append(missing, "http_v2_module（http2 on 需要）")
-			}
-			if len(missing) > 0 {
-				add("nginx_module", "error", "nginx 缺少 http 模式必需模块", append(missing, firstLine)...)
-			} else {
-				add("nginx_module", "ok", "nginx 带 http_grpc + http_v2 模块", firstLine)
-			}
 		} else {
-			if !strings.Contains(version, "stream_ssl_preread_module") {
-				add("nginx_module", "error", "nginx 缺少 stream_ssl_preread_module（stream SNI 分流需要）", firstLine)
-			} else {
-				add("nginx_module", "ok", "nginx 带 stream + ssl_preread 模块", firstLine)
-			}
+			check := nginxGen.CheckFrontModeModules(target, version)
+			add("nginx_module", check.Status, check.Message, append(check.Details, firstLine)...)
 		}
 	}
 
