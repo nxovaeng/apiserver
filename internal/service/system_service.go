@@ -425,7 +425,7 @@ func (s *SystemService) GetXrayStatus() *dto.XrayStatusResponse {
 
 func (s *SystemService) RestartXray() (*dto.XrayRestartResponse, error) {
 	if out, err := exec.Command("systemctl", "restart", "xray").CombinedOutput(); err != nil {
-		return nil, NewSystemCommandError("Failed to restart Xray: "+strings.TrimSpace(string(out)), err)
+		return nil, NewSystemCommandError(certPermissionHint("Failed to restart Xray: "+strings.TrimSpace(string(out))), err)
 	}
 	st := s.GetXrayStatus()
 	return &dto.XrayRestartResponse{
@@ -843,7 +843,7 @@ func (s *SystemService) ApplyXrayConfig(req ...dto.XrayApplyRequest) (*dto.XrayA
 	}
 
 	if err := restartXrayService(); err != nil {
-		return nil, NewSystemCommandError("重启 Xray 服务失败，配置已写入但服务仍在运行旧配置: "+err.Error(), err)
+		return nil, NewSystemCommandError(certPermissionHint("重启 Xray 服务失败，配置已写入但服务仍在运行旧配置: "+err.Error()), err)
 	}
 	applogger.Info("Xray service restarted successfully")
 

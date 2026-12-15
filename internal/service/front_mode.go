@@ -51,6 +51,10 @@ func (s *SystemService) GetFrontModeStatus() (*dto.FrontModeStatusResponse, erro
 		AppliedFrontMode: string(applied),
 		Dirty:            current != applied,
 		Precheck:         precheck,
+		// Judged against the current mode: a non-root xray that
+		// cannot read the keys is broken right now in stream mode,
+		// even though the bundled precheck targets the other mode.
+		XrayServiceUser: s.xrayServiceUserStatus(current),
 	}, nil
 }
 
@@ -434,6 +438,15 @@ func (s *SystemService) precheckFrontModeLocked(target models.FrontMode) *dto.Fr
 			apiEnabled, apiDomain, speedEnabled, speedDomain, panelDomains, nginxGen)
 	}
 
+	// --- xray service user / certificate key readability -------------------
+	// Stream mode: xray terminates TLS and must read the private
+	// keys; a non-root unit (hand-installed xray-core) dies with
+	// permission denied. Block up front with the one-click fix.
+	{
+		status, message, details := s.xrayServiceUserCheck(target)
+		add("xray_service_user", status, message, details...)
+	}
+
 	// --- xray config generation ----------------------------------------------
 	if _, _, err := s.generateXrayConfigForMode(target); err != nil {
 		add("xray_config", "error", "目标模式 Xray 配置生成失败: "+err.Error())
@@ -781,7 +794,7 @@ func (s *SystemService) SwitchFrontMode(targetRaw string) (*dto.FrontModeSwitchR
 		resp.RolledBack = true
 		resp.FrontMode = string(current)
 		resp.Warnings = append(resp.Warnings, issues...)
-		resp.Message = reason + "；已回滚到 " + string(current) + " 模式（文件集、front_mode、Xray 旧配置）"
+		resp.Message = certPermissionHint(reason + "；已回滚到 " + string(current) + " 模式（文件集、front_mode、Xray 旧配置）")
 		if len(issues) > 0 {
 			resp.Message += "；回滚警告: " + strings.Join(issues, "；")
 		}

@@ -235,6 +235,7 @@ func (s *Server) setupRoutes() {
 		apiV1.GET("/nginx/front-mode", s.v1Handler.GetFrontMode)
 		apiV1.GET("/nginx/front-mode/precheck", s.v1Handler.PrecheckFrontMode)
 		apiV1.POST("/nginx/front-mode/switch", s.v1Handler.SwitchFrontMode)
+		apiV1.POST("/xray/root-override", s.v1Handler.ApplyXrayRootOverride)
 		apiV1.GET("/tunnels/cf/status", s.v1Handler.GetCFTunnelStatus)
 		apiV1.POST("/tunnels/cf/install", s.v1Handler.InstallCFTunnel)
 		apiV1.POST("/tunnels/cf/setup", s.v1Handler.SetupCFTunnel)

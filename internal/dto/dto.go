@@ -1141,6 +1141,40 @@ type FrontModePrecheckReport struct {
 	Files         FrontModeFileChanges     `json:"files"`
 }
 
+// XrayServiceUserStatus reports the xray unit's service user and
+// whether it can read the inbound certificate private keys xray
+// itself needs in stream mode (xray terminates TLS there). A
+// hand-installed xray-core unit usually runs as nobody/DynamicUser
+// and dies on 0600 root keys with permission denied; Fixable means
+// the one-click root override applies.
+type XrayServiceUserStatus struct {
+	Known          bool     `json:"known"`
+	Skipped        bool     `json:"skipped"`
+	User           string   `json:"user"`
+	Group          string   `json:"group"`
+	DynamicUser    bool     `json:"dynamic_user"`
+	IsRoot         bool     `json:"is_root"`
+	Fixable        bool     `json:"fixable"`
+	UnreadableKeys []string `json:"unreadable_keys"`
+	Message        string   `json:"message"`
+}
+
+// XrayRootOverrideResponse reports the one-click root override:
+// write /etc/systemd/system/xray.service.d/override.conf
+// (User=root/Group=root), daemon-reload, restart xray, verify
+// active; failure restores the previous override and restarts.
+type XrayRootOverrideResponse struct {
+	Applied       bool     `json:"applied"`
+	AlreadyRoot   bool     `json:"already_root"`
+	RolledBack    bool     `json:"rolled_back"`
+	OverridePath  string   `json:"override_path"`
+	BackupPath    string   `json:"backup_path"`
+	XrayRestarted bool     `json:"xray_restarted"`
+	Active        bool     `json:"active"`
+	Warnings      []string `json:"warnings"`
+	Message       string   `json:"message"`
+}
+
 // FrontModeStatusResponse reports the configured/applied front mode
 // plus the precheck for switching to the other mode.
 type FrontModeStatusResponse struct {
@@ -1148,6 +1182,7 @@ type FrontModeStatusResponse struct {
 	AppliedFrontMode string                   `json:"applied_front_mode"`
 	Dirty            bool                     `json:"dirty"`
 	Precheck         *FrontModePrecheckReport `json:"precheck"`
+	XrayServiceUser  *XrayServiceUserStatus   `json:"xray_service_user"`
 }
 
 // FrontModeSwitchRequest asks for a transactional mode switch.

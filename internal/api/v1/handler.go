@@ -988,6 +988,19 @@ func (h *Handler) SwitchFrontMode(c *gin.Context) {
 	respondOK(c, res)
 }
 
+// ApplyXrayRootOverride handles POST /api/v1/xray/root-override.
+// 写操作会被审计中间件记录。仅在用户于桌面端确认后调用：写 systemd
+// drop-in 让 xray 以 root 运行（stream 模式读证书私钥），daemon-reload
+// 并重启 xray 验活，失败回滚 override。域结果恒 200。
+func (h *Handler) ApplyXrayRootOverride(c *gin.Context) {
+	res, err := h.System.ApplyXrayRootOverride()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
 // GetCFTunnelStatus handles GET /api/v1/tunnels/cf/status.
 func (h *Handler) GetCFTunnelStatus(c *gin.Context) {
 	respondOK(c, h.Tunnels.GetStatus(c.Request.Context()))

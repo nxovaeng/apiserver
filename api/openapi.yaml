@@ -1901,6 +1901,21 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/xray/root-override:
+    post:
+      tags: [Xray & System]
+      summary: One-click fix xray service user to root via systemd drop-in (write override.conf User=root/Group=root, daemon-reload, restart xray, verify active; failure rolls back the override). Explicit user confirmation only.
+      operationId: applyXrayRootOverride
+      responses:
+        "200":
+          description: Override outcome; applied=false covers already-root and rolled-back failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/XrayRootOverrideEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/tunnels/cf/status:
     get:
       tags: [Xray & System]
@@ -4489,6 +4504,9 @@ components:
         precheck:
           $ref: "#/components/schemas/FrontModePrecheckReport"
           description: Precheck for switching to the other mode
+        xray_service_user:
+          $ref: "#/components/schemas/XrayServiceUserStatus"
+          description: xray unit service user and certificate-key readability for the current mode
 
     FrontModeSwitchRequest:
       type: object
@@ -4550,6 +4568,65 @@ components:
           type: boolean
         data:
           $ref: "#/components/schemas/FrontModeSwitchResponse"
+
+    XrayServiceUserStatus:
+      type: object
+      properties:
+        known:
+          type: boolean
+        skipped:
+          type: boolean
+          description: Non-system config paths (tests/sandboxes); probe skipped
+        user:
+          type: string
+        group:
+          type: string
+        dynamic_user:
+          type: boolean
+        is_root:
+          type: boolean
+        fixable:
+          type: boolean
+          description: Non-root unit; the root override one-click fix applies
+        unreadable_keys:
+          type: array
+          items:
+            type: string
+        message:
+          type: string
+
+    XrayRootOverrideResponse:
+      type: object
+      properties:
+        applied:
+          type: boolean
+        already_root:
+          type: boolean
+        rolled_back:
+          type: boolean
+        override_path:
+          type: string
+        backup_path:
+          type: string
+        xray_restarted:
+          type: boolean
+        active:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        message:
+          type: string
+
+    XrayRootOverrideEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: "#/components/schemas/XrayRootOverrideResponse"
 
     SettingsDTO:
       type: object
