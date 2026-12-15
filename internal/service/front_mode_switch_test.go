@@ -624,3 +624,101 @@ func TestUpdateSettingsFrontModeSwitch(t *testing.T) {
 		t.Fatal("applied mode must stay stream")
 	}
 }
+
+// Regression (2026-12-16): an inbound bound to a certificate-less
+// domain record but covered by a wildcard certificate record could
+// switch stream -> http (cert enrichment existed for http) yet
+// http -> stream generation failed / left the plaintext config,
+// because enrichment was http-only. Both directions must now
+// generate, write and restart with the matching certificate.
+func TestFrontModeSwitchBackWithWildcardCertOnly(t *testing.T) {
+	svc, db, cfg, tmpDir, _ := setupSwitchEnv(t)
+	// Wildcard record carries the certificate files; the bound
+	// record (node.example.com) carries none.
+	wild := models.Domain{
+		Domain: "example.com", Type: models.DomainTypeDirect, IsWildcard: true,
+		CertPath: filepath.Join(tmpDir, "node.crt"), KeyPath: filepath.Join(tmpDir, "node.key"),
+		Enabled: true,
+	}
+	if err := db.Create(&wild).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.Domain{}).Where("domain = ?", "node.example.com").
+		Updates(map[string]interface{}{"cert_path": "", "key_path": ""}).Error; err != nil {
+		t.Fatal(err)
+	}
+	xrayRestarts := 0
+	restartXrayService = func() error { xrayRestarts++; return nil }
+
+	resp, err := svc.SwitchFrontMode("http")
+	if err != nil || !resp.Applied {
+		t.Fatalf("switch to http: %+v err=%v", resp, err)
+	}
+	raw, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"security": "none"`) || strings.Contains(string(raw), "tlsSettings") {
+		t.Fatalf("http config must be plaintext:\n%s", raw)
+	}
+
+	resp, err = svc.SwitchFrontMode("stream")
+	if err != nil || !resp.Applied || resp.RolledBack {
+		t.Fatalf("switch back to stream must apply: %+v err=%v", resp, err)
+	}
+	raw, err = os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"security": "tls"`) ||
+		!strings.Contains(string(raw), filepath.Join(tmpDir, "node.crt")) {
+		t.Fatalf("stream config must restore TLS with wildcard cert:\n%s", raw)
+	}
+	if xrayRestarts != 2 {
+		t.Fatalf("xray restarts = %d, want 2 (one per switch)", xrayRestarts)
+	}
+	if models.GetFrontMode(db) != models.FrontModeStream || GetAppliedFrontMode(db) != models.FrontModeStream {
+		t.Fatal("front_mode/applied must be stream after switch back")
+	}
+}
+
+// Regression (2026-12-16): configured/applied mode already stream
+// but the on-disk xray config still has the http plaintext shape.
+// Switching to stream must repair (regenerate, write, restart)
+// instead of no-oping on AlreadyInMode.
+func TestFrontModeSwitchRepairsDiskDrift(t *testing.T) {
+	svc, _, cfg, _, _ := setupSwitchEnv(t)
+	_, httpJSON, err := svc.generateXrayConfigForMode(models.FrontModeHTTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Xray.ConfigPath, httpJSON, 0644); err != nil {
+		t.Fatal(err)
+	}
+	xrayRestarts := 0
+	restartXrayService = func() error { xrayRestarts++; return nil }
+
+	resp, err := svc.SwitchFrontMode("stream")
+	if err != nil || !resp.Applied || resp.RolledBack {
+		t.Fatalf("drift repair switch must apply: %+v err=%v", resp, err)
+	}
+	raw, err := os.ReadFile(cfg.Xray.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"security": "tls"`) || strings.Contains(string(raw), `"security": "none"`) {
+		t.Fatalf("drifted config must be rewritten to TLS shape:\n%s", raw)
+	}
+	if xrayRestarts != 1 {
+		t.Fatalf("xray restarts = %d, want 1", xrayRestarts)
+	}
+
+	// Now in sync: a second switch is a true no-op.
+	resp, err = svc.SwitchFrontMode("stream")
+	if err != nil || resp.Applied || resp.RolledBack {
+		t.Fatalf("in-sync switch must no-op: %+v err=%v", resp, err)
+	}
+	if xrayRestarts != 1 {
+		t.Fatalf("no-op must not restart xray, restarts=%d", xrayRestarts)
+	}
+}

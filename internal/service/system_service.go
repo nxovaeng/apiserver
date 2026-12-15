@@ -462,24 +462,26 @@ func (s *SystemService) generateXrayConfigForMode(mode models.FrontMode) (*xray.
 		return nil, nil, NewInternalError("Failed to load routing rules for Xray config", err)
 	}
 
-	// Http front mode: a bound inbound whose domain record carries no
-	// certificate paths may still be covered by a matching (wildcard)
-	// record, which nginx will use; enrich the copy so generation
-	// does not reject it for the wrong reason. No match leaves the
-	// paths empty and the generator errors with the nginx-side
-	// certificate wording.
-	if mode == models.FrontModeHTTP {
-		for i := range inbounds {
-			d := inbounds[i].Domain
-			if d == nil || (strings.TrimSpace(d.CertPath) != "" && strings.TrimSpace(d.KeyPath) != "") {
-				continue
-			}
-			if certDom, _, err := findMatchingDomainCert(s.db, inboundEffectiveDomain(inbounds[i])); err == nil && certDom != nil {
-				copied := *d
-				copied.CertPath = certDom.CertPath
-				copied.KeyPath = certDom.KeyPath
-				inbounds[i].Domain = &copied
-			}
+	// A bound inbound whose domain record carries no certificate
+	// paths may still be covered by a matching (wildcard) record.
+	// Enrich the copy in BOTH modes: http mode needs the paths for
+	// the nginx 443 server, stream mode needs them for the xray
+	// tlsSettings it terminates TLS with. Enriching only http made
+	// http -> stream generation fail (or, pre-transaction, leave the
+	// plaintext http config in place) for inbounds created under
+	// http mode against a certificate-less bound record. No match
+	// leaves the paths empty and the generator errors with the
+	// mode-appropriate certificate wording.
+	for i := range inbounds {
+		d := inbounds[i].Domain
+		if d == nil || (strings.TrimSpace(d.CertPath) != "" && strings.TrimSpace(d.KeyPath) != "") {
+			continue
+		}
+		if certDom, _, err := findMatchingDomainCert(s.db, inboundEffectiveDomain(inbounds[i])); err == nil && certDom != nil {
+			copied := *d
+			copied.CertPath = certDom.CertPath
+			copied.KeyPath = certDom.KeyPath
+			inbounds[i].Domain = &copied
 		}
 	}
 

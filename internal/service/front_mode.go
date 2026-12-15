@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"xray-panel-server/internal/dto"
 	"xray-panel-server/internal/models"
 	"xray-panel-server/internal/nginx"
+	"xray-panel-server/internal/xray"
 )
 
 // restartXrayService restarts the xray unit; a var so switch
@@ -599,6 +601,52 @@ func frontModeDomainPreview(target models.FrontMode, plan *managedNginxPlan, ena
 	return out
 }
 
+// verifyXrayConfigForMode self-checks a generated (or read-back)
+// xray config against the target front mode: every enabled
+// domain-bound proxy inbound must carry security=tls with
+// certificates in stream mode (xray terminates TLS) and
+// security=none without tlsSettings in http mode (nginx terminates
+// TLS, grpc_pass/proxy_pass to plaintext loopback). A mismatch
+// means generation and the live nginx front would disagree, so the
+// switch must not record the mode as applied.
+func (s *SystemService) verifyXrayConfigForMode(cfg *xray.Config, mode models.FrontMode) error {
+	if cfg == nil {
+		return fmt.Errorf("xray 配置为空")
+	}
+	var inbounds []models.Inbound
+	if err := s.db.Where("enabled = ? AND domain_id <> ''", true).Find(&inbounds).Error; err != nil {
+		return err
+	}
+	byTag := map[string]*xray.InboundConfig{}
+	for i := range cfg.Inbounds {
+		byTag[cfg.Inbounds[i].Tag] = &cfg.Inbounds[i]
+	}
+	for _, inb := range inbounds {
+		if inb.Protocol == models.ProtocolWireGuard {
+			continue
+		}
+		gen, ok := byTag[inb.Tag]
+		if !ok {
+			return fmt.Errorf("入站 %s 未出现在生成的 xray 配置中", inb.Tag)
+		}
+		security := ""
+		hasTLS := false
+		if gen.StreamSettings != nil {
+			security = gen.StreamSettings.Security
+			hasTLS = gen.StreamSettings.TLSSettings != nil &&
+				len(gen.StreamSettings.TLSSettings.Certificates) > 0
+		}
+		if mode == models.FrontModeStream {
+			if security != "tls" || !hasTLS {
+				return fmt.Errorf("入站 %s 在 stream 模式应为 security=tls 且带证书，实际 security=%q tlsSettings=%v", inb.Tag, security, hasTLS)
+			}
+		} else if security != "none" || gen.StreamSettings == nil || gen.StreamSettings.TLSSettings != nil {
+			return fmt.Errorf("入站 %s 在 http 模式应为 security=none 明文回环，实际 security=%q", inb.Tag, security)
+		}
+	}
+	return nil
+}
+
 // SwitchFrontMode runs the transactional front-mode switch:
 // precheck -> build target file set + xray config -> staged
 // nginx -t -> atomic file-set replace -> restart nginx -> restart
@@ -623,30 +671,51 @@ func (s *SystemService) SwitchFrontMode(targetRaw string) (*dto.FrontModeSwitchR
 		Warnings:    append([]string{}, preview.Warnings...),
 		Preview:     preview,
 	}
-	if preview.AlreadyInMode {
-		resp.Message = "已处于 " + string(target) + " 模式，未做任何改动"
+	if s.nginxGen == nil {
+		return nil, NewSystemCommandError("nginx 生成器未配置，无法切换前置模式", nil)
+	}
+	nginxGen := s.nginxGen
+	configPath, binaryPath := s.xrayPaths()
+
+	// Generate the target-mode xray config up front and self-check
+	// its TLS shape, so a generation asymmetry can never leave the
+	// old mode's config running under the new nginx front.
+	cfgObj, configJSON, err := s.generateXrayConfigForMode(target)
+	if err != nil {
+		resp.Message = "生成目标模式 Xray 配置失败，未做任何改动: " + err.Error()
 		return resp, nil
+	}
+	if err := s.verifyXrayConfigForMode(cfgObj, target); err != nil {
+		resp.Message = "目标模式 Xray 配置自检失败，未做任何改动: " + err.Error()
+		return resp, nil
+	}
+
+	driftRepair := false
+	if preview.AlreadyInMode {
+		// Configured and applied mode already equal the target, but
+		// the on-disk xray config may have drifted (e.g. still the
+		// http plaintext shape after an interrupted switch or a
+		// manual edit). Only no-op when the disk content really is
+		// the target-mode config; otherwise fall through to the
+		// transaction and repair it.
+		if disk, readErr := os.ReadFile(configPath); readErr == nil && sha256Hex(disk) == sha256Hex(configJSON) {
+			resp.Message = "已处于 " + string(target) + " 模式，磁盘 Xray 配置与目标模式一致，未做任何改动"
+			return resp, nil
+		}
+		driftRepair = true
+		resp.Warnings = append(resp.Warnings,
+			"配置/已应用模式已是 "+string(target)+"，但磁盘 Xray 配置与目标模式不一致，将重新生成写盘并重启修复")
 	}
 	if !preview.OK {
 		resp.Message = "预检未通过，未做任何改动：" + strings.Join(preview.Errors, "；")
 		return resp, nil
 	}
-	if s.nginxGen == nil {
-		return nil, NewSystemCommandError("nginx 生成器未配置，无法切换前置模式", nil)
-	}
-	nginxGen := s.nginxGen
 
 	plan, err := buildManagedNginxPlan(s.db, nginxGen, "", target)
 	if err != nil {
 		resp.Message = "生成目标模式 nginx 文件集失败，未做任何改动: " + err.Error()
 		return resp, nil
 	}
-	_, configJSON, err := s.generateXrayConfigForMode(target)
-	if err != nil {
-		resp.Message = "生成目标模式 Xray 配置失败，未做任何改动: " + err.Error()
-		return resp, nil
-	}
-	configPath, binaryPath := s.xrayPaths()
 	if err := s.validateXrayConfigJSON(binaryPath, configJSON); err != nil {
 		resp.Message = "目标模式 Xray 配置校验失败，未做任何改动: " + err.Error()
 		return resp, nil
@@ -733,6 +802,12 @@ func (s *SystemService) SwitchFrontMode(targetRaw string) (*dto.FrontModeSwitchR
 	if err := writeFileAtomically(configPath, configJSON, 0644); err != nil {
 		return rollback("写入 Xray 配置失败: " + err.Error())
 	}
+	// Read back what actually landed on disk: the switch is only
+	// real if the file xray will load is byte-identical to the
+	// target-mode config that passed the self-check.
+	if disk, readErr := os.ReadFile(configPath); readErr != nil || sha256Hex(disk) != sha256Hex(configJSON) {
+		return rollback(fmt.Sprintf("Xray 配置写后读回不一致（read err=%v），未确认落盘", readErr))
+	}
 	// Restart (not reload): the 443 listener changes type between
 	// stream and http ssl, which a reload cannot swap.
 	nginxRestartAttempted = true
@@ -745,6 +820,19 @@ func (s *SystemService) SwitchFrontMode(targetRaw string) (*dto.FrontModeSwitchR
 		return rollback("重启 Xray 失败: " + err.Error())
 	}
 	resp.XrayRestarted = true
+	// Final self-check on the exact bytes now on disk before
+	// recording the mode as applied.
+	if disk, readErr := os.ReadFile(configPath); readErr != nil {
+		return rollback("重启后读回 Xray 配置失败: " + readErr.Error())
+	} else {
+		var diskCfg xray.Config
+		if err := json.Unmarshal(disk, &diskCfg); err != nil {
+			return rollback("重启后 Xray 配置解析失败: " + err.Error())
+		}
+		if err := s.verifyXrayConfigForMode(&diskCfg, target); err != nil {
+			return rollback("重启后 Xray 配置与目标模式不一致: " + err.Error())
+		}
+	}
 	if err := upsertSettingKV(s.db, appliedConfigHashKey, sha256Hex(configJSON)); err != nil {
 		return rollback("记录已应用配置哈希失败: " + err.Error())
 	}
@@ -766,7 +854,10 @@ func (s *SystemService) SwitchFrontMode(targetRaw string) (*dto.FrontModeSwitchR
 	}
 	resp.Applied = true
 	resp.FrontMode = string(target)
-	resp.Message = fmt.Sprintf("已切换到 %s 模式：nginx 文件集已替换并重启，Xray 已重启，订阅链接不变", target)
+	resp.Message = fmt.Sprintf("已切换到 %s 模式：nginx 文件集已替换并重启，Xray 配置已按目标模式写盘并重启，订阅链接不变", target)
+	if driftRepair {
+		resp.Message = fmt.Sprintf("已修复 %s 模式漂移：Xray 配置已按目标模式重新生成写盘并重启 nginx/xray", target)
+	}
 	return resp, nil
 }
 
