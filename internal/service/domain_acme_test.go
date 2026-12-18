@@ -305,7 +305,7 @@ func TestExecAcmeRunnerAccountDirs(t *testing.T) {
 	}
 
 	// Default account: historical args, no --config-home.
-	out, code, err := runner.Run(context.Background(), []string{"--list", "--raw"}, nil)
+	out, code, err := runner.Run(context.Background(), []string{"--list", "--listraw"}, nil)
 	if err != nil || code != 0 {
 		t.Fatalf("default run: code=%d err=%v out=%s", code, err, out)
 	}
@@ -318,7 +318,7 @@ func TestExecAcmeRunnerAccountDirs(t *testing.T) {
 	acctDir := filepath.Join(certDir, "accounts", "cf2")
 	out, code, err = runner.RunAccount(context.Background(),
 		AcmeAccountDirs{ConfigHome: acctDir, CertHome: acctDir},
-		[]string{"--list", "--raw"}, nil)
+		[]string{"--list", "--listraw"}, nil)
 	if err != nil || code != 0 {
 		t.Fatalf("account run: code=%d err=%v out=%s", code, err, out)
 	}

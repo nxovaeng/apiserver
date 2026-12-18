@@ -243,7 +243,7 @@ type acmeListEntry struct {
 	IsECC     bool
 }
 
-// parseAcmeListRaw parses `acme.sh --list --raw` output:
+// parseAcmeListRaw parses `acme.sh --list --listraw` output:
 // Main_Domain|KeyLength|SAN_Domains|Profile|CA|Created|Renew with the
 // key length quoted, e.g. example.com|"ec-256"|*.example.com||LetsEncrypt|...
 func parseAcmeListRaw(output string) []acmeListEntry {
@@ -279,6 +279,7 @@ var acmeDomainConfKeys = map[string]bool{
 	"Le_ReloadCmd": true, "Le_RealCertPath": true, "Le_RealKeyPath": true,
 	"Le_RealCACertPath": true, "Le_RealFullChainPath": true,
 	"Le_NextRenewTime": true, "Le_CertCreateTime": true,
+	"Le_NextRenewTimeStr": true, "Le_CertCreateTimeStr": true,
 }
 
 func readAcmeDomainConf(path string) map[string]string {
@@ -324,46 +325,119 @@ func acmeCertDirFor(certHome, domain string, isECC bool) string {
 	return filepath.Join(certHome, candidates[0])
 }
 
+// acmeCAShortName mirrors acme.sh _getCAShortName for the CAs this panel
+// can issue from; unknown API URLs pass through, empty means the old
+// LetsEncrypt default.
+func acmeCAShortName(api string) string {
+	switch strings.ToLower(strings.TrimSpace(api)) {
+	case "", "https://acme-v02.api.letsencrypt.org/directory":
+		return "LetsEncrypt.org"
+	case "https://acme.zerossl.com/v2/dv90":
+		return "ZeroSSL.com"
+	case "https://acme-staging-v02.api.letsencrypt.org/directory":
+		return "LetsEncrypt.org_test"
+	default:
+		return api
+	}
+}
+
+// acmeCertDTOFromConf builds one list row from a domain conf (whitelist
+// keys only). List-derived fields (SAN/CA/created) win when present; the
+// conf supplies them on the local-scan fallback path.
+func acmeCertDTOFromConf(acctID, domain, dir string, isECC bool, conf map[string]string, e *acmeListEntry) dto.AcmeCertDTO {
+	cert := dto.AcmeCertDTO{
+		AccountID:     acctID,
+		Domain:        domain,
+		SANDomains:    conf["Le_Alt"],
+		KeyLength:     conf["Le_Keylength"],
+		IsECC:         isECC,
+		CA:            acmeCAShortName(conf["Le_API"]),
+		CreatedAt:     conf["Le_CertCreateTimeStr"],
+		ReloadCmd:     conf["Le_ReloadCmd"],
+		RealCertPath:  conf["Le_RealCertPath"],
+		RealKeyPath:   conf["Le_RealKeyPath"],
+		RealFullChain: conf["Le_RealFullChainPath"],
+		CertDir:       dir,
+		Status:        "acme_only",
+	}
+	if cert.CreatedAt == "" {
+		if ts, err := strconv.ParseInt(conf["Le_CertCreateTime"], 10, 64); err == nil && ts > 0 {
+			cert.CreatedAt = time.Unix(ts, 0).UTC().Format(time.RFC3339)
+		}
+	}
+	if e != nil {
+		cert.SANDomains, cert.KeyLength, cert.CA, cert.CreatedAt = e.SAN, e.KeyLength, e.CA, e.Created
+	}
+	if ts, err := strconv.ParseInt(conf["Le_NextRenewTime"], 10, 64); err == nil && ts > 0 {
+		t := time.Unix(ts, 0)
+		cert.NextRenewAt = &t
+	}
+	// Expiry from the issued fullchain on disk (real path preferred).
+	expiryPath := cert.RealFullChain
+	if expiryPath == "" || !fileExists(expiryPath) {
+		expiryPath = filepath.Join(dir, "fullchain.cer")
+	}
+	if _, expiry, _, _, err := utils.ParseCertificateDetails(expiryPath); err == nil {
+		cert.CertExpiryDate = &expiry
+		days := int(time.Until(expiry).Hours() / 24)
+		cert.DaysToExpiry = &days
+	}
+	return cert
+}
+
+// scanAcmeCertHome rebuilds the renewal list straight from the account's
+// cert-home domain directories — the same source `acme.sh --list` itself
+// scans — for when the acme.sh invocation fails (bad flag on an old/new
+// build, broken install). A .removed conf no longer counts, matching
+// --remove semantics. Error only when cert-home itself is unreadable.
+func scanAcmeCertHome(acct *models.AcmeAccount, dirs AcmeAccountDirs) ([]dto.AcmeCertDTO, error) {
+	entries, err := os.ReadDir(dirs.CertHome)
+	if err != nil {
+		return nil, err
+	}
+	certs := []dto.AcmeCertDTO{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		base := strings.TrimSuffix(e.Name(), "_ecc")
+		dir := filepath.Join(dirs.CertHome, e.Name())
+		confPath := filepath.Join(dir, base+".conf")
+		if !fileExists(confPath) {
+			continue
+		}
+		conf := readAcmeDomainConf(confPath)
+		domain := conf["Le_Domain"]
+		if domain == "" {
+			domain = base
+		}
+		isECC := strings.HasSuffix(e.Name(), "_ecc") ||
+			strings.HasPrefix(strings.ToLower(conf["Le_Keylength"]), "ec")
+		certs = append(certs, acmeCertDTOFromConf(acct.ID, domain, dir, isECC, conf, nil))
+	}
+	return certs, nil
+}
+
+// listAcmeEntries returns the acme-side rows. On acme.sh failure it
+// degrades to a local cert-home scan with a warning instead of an empty
+// list; nil certs + warning means even the scan failed.
 func (s *DomainService) listAcmeEntries(ctx context.Context, acct *models.AcmeAccount, dirs AcmeAccountDirs) ([]dto.AcmeCertDTO, []string) {
-	output, _, runErr := s.acmeRunner.RunAccount(ctx, dirs, []string{"--list", "--raw"}, nil)
+	output, _, runErr := s.acmeRunner.RunAccount(ctx, dirs, []string{"--list", "--listraw"}, nil)
 	if runErr != nil {
-		return nil, []string{"读取 acme.sh 续期列表失败（acme.sh 未安装或不可用）: " + strings.TrimSpace(output)}
+		certs, scanErr := scanAcmeCertHome(acct, dirs)
+		if scanErr != nil {
+			return nil, []string{"读取 acme.sh 续期列表失败（acme.sh 未安装或不可用），本地扫描证书目录也失败: " +
+				strings.TrimSpace(output) + " / " + scanErr.Error()}
+		}
+		return certs, []string{"acme.sh --list 执行失败，已降级为本地扫描证书目录生成列表（续期状态以 acme.sh 实际为准）: " +
+			strings.TrimSpace(output)}
 	}
 	entries := parseAcmeListRaw(output)
 	certs := make([]dto.AcmeCertDTO, 0, len(entries))
 	for _, e := range entries {
 		dir := acmeCertDirFor(dirs.CertHome, e.Domain, e.IsECC)
 		conf := readAcmeDomainConf(filepath.Join(dir, e.Domain+".conf"))
-		cert := dto.AcmeCertDTO{
-			AccountID:     acct.ID,
-			Domain:        e.Domain,
-			SANDomains:    e.SAN,
-			KeyLength:     e.KeyLength,
-			IsECC:         e.IsECC,
-			CA:            e.CA,
-			CreatedAt:     e.Created,
-			ReloadCmd:     conf["Le_ReloadCmd"],
-			RealCertPath:  conf["Le_RealCertPath"],
-			RealKeyPath:   conf["Le_RealKeyPath"],
-			RealFullChain: conf["Le_RealFullChainPath"],
-			CertDir:       dir,
-			Status:        "acme_only",
-		}
-		if ts, err := strconv.ParseInt(conf["Le_NextRenewTime"], 10, 64); err == nil && ts > 0 {
-			t := time.Unix(ts, 0)
-			cert.NextRenewAt = &t
-		}
-		// Expiry from the issued fullchain on disk (real path preferred).
-		expiryPath := cert.RealFullChain
-		if expiryPath == "" || !fileExists(expiryPath) {
-			expiryPath = filepath.Join(dir, "fullchain.cer")
-		}
-		if _, expiry, _, _, err := utils.ParseCertificateDetails(expiryPath); err == nil {
-			cert.CertExpiryDate = &expiry
-			days := int(time.Until(expiry).Hours() / 24)
-			cert.DaysToExpiry = &days
-		}
-		certs = append(certs, cert)
+		certs = append(certs, acmeCertDTOFromConf(acct.ID, e.Domain, dir, e.IsECC, conf, &e))
 	}
 	return certs, nil
 }
@@ -482,7 +556,9 @@ func (s *DomainService) findAcmeEntry(ctx context.Context, acct *models.AcmeAcco
 			return &certs[i], nil
 		}
 	}
-	if len(warnings) > 0 {
+	// Degraded local-scan results still identify entries; only a hard
+	// failure (nil certs) blocks remove/reload.
+	if certs == nil && len(warnings) > 0 {
 		return nil, NewSystemCommandError(warnings[0], fmt.Errorf("acme list failed"))
 	}
 	return nil, NewNotFoundError("acme.sh 续期列表中没有该域名: " + domain)

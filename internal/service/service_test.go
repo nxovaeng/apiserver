@@ -709,6 +709,8 @@ type fakeAcmeRunner struct {
 	out      string
 	// listOut, when set, is returned for --list calls.
 	listOut string
+	// listFail makes --list fail like a real acme.sh rejecting a flag.
+	listFail bool
 }
 
 func (f *fakeAcmeRunner) Run(ctx context.Context, args []string, extraEnv []string) (string, int, error) {
@@ -727,6 +729,9 @@ func (f *fakeAcmeRunner) RunAccount(ctx context.Context, acct service.AcmeAccoun
 		return f.out, f.code, errors.New("acme failed")
 	}
 	if len(args) > 0 && args[0] == "--list" {
+		if f.listFail {
+			return "Unknown parameter: --raw", 1, errors.New("exit status 1")
+		}
 		return f.listOut, 0, nil
 	}
 	if len(args) > 0 && (args[0] == "--remove" || args[0] == "--install-cert" || args[0] == "--install-cronjob") {

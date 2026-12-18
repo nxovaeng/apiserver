@@ -138,6 +138,20 @@ func TestAcmeCertListMergeAndConfParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// acme.sh's raw-list flag is --listraw; --raw is rejected on a real
+	// box ("Unknown parameter: --raw", v0.3.9 field report).
+	foundList := false
+	for _, call := range runner.calls {
+		if len(call) > 0 && call[0] == "--list" {
+			foundList = true
+			if strings.Join(call, " ") != "--list --listraw" {
+				t.Fatalf("list args: %v", call)
+			}
+		}
+	}
+	if !foundList {
+		t.Fatal("--list not called")
+	}
 	byDomain := map[string]dto.AcmeCertDTO{}
 	for _, c := range res.Certs {
 		byDomain[c.Domain] = c
@@ -349,5 +363,98 @@ func TestAcmeIssueAccountIsolationAndCron(t *testing.T) {
 	}
 	if strings.Contains(res2.Domain.CertPath, "accounts") {
 		t.Fatalf("default account cert path changed: %s", res2.Domain.CertPath)
+	}
+}
+
+// When `acme.sh --list` fails (e.g. Unknown parameter on a mismatched
+// build), the list degrades to scanning cert-home domain confs instead
+// of going blank; three-state panel matching still applies.
+func TestAcmeCertListLocalScanFallback(t *testing.T) {
+	db, cfg, tmpDir := setupTestEnv(t)
+	svc := service.NewDomainService(db, cfg)
+	reloadB64 := base64.StdEncoding.EncodeToString([]byte("systemctl reload nginx; systemctl restart xray"))
+	dir := writeAcmeConfFixture(t, cfg.Nginx.CertDir, "example.com", true, map[string]string{
+		"Le_API":               "https://acme-v02.api.letsencrypt.org/directory",
+		"Le_CertCreateTimeStr": "2026-01-01T00:00:00Z",
+		"Le_ReloadCmd":         reloadB64,
+		"Le_RealFullChainPath": filepath.Join(tmpDir, "ssl", "fullchain.pem"),
+		"Le_RealKeyPath":       filepath.Join(tmpDir, "ssl", "key.pem"),
+	})
+	writeAcmeConfFixture(t, cfg.Nginx.CertDir, "orphan.example.com", false, map[string]string{
+		"Le_Keylength": "2048",
+		"Le_API":       "https://acme.zerossl.com/v2/DV90",
+	})
+	// A removed entry (conf renamed away) must not reappear.
+	removed := writeAcmeConfFixture(t, cfg.Nginx.CertDir, "gone.example.com", true, nil)
+	if err := os.Rename(filepath.Join(removed, "gone.example.com.conf"),
+		filepath.Join(removed, "gone.example.com.conf.removed")); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeAcmeRunner{certDir: cfg.Nginx.CertDir, listFail: true}
+	svc.SetAcmeRunner(runner)
+	if err := db.Create(&models.Domain{
+		Domain: "*.example.com", Type: models.DomainTypeDirect, IsWildcard: true,
+		CertPath: filepath.Join(dir, "fullchain.cer"), KeyPath: filepath.Join(dir, "example.com.key"),
+		Enabled: true,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&models.Domain{
+		Domain: "manual.example.com", Type: models.DomainTypeDirect,
+		CertPath: filepath.Join(tmpDir, "manual.pem"), KeyPath: filepath.Join(tmpDir, "manual.key"),
+		Enabled: true,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.ListAcmeCerts(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "本地扫描") ||
+		!strings.Contains(res.Warnings[0], "Unknown parameter") {
+		t.Fatalf("degraded warning: %v", res.Warnings)
+	}
+	byDomain := map[string]dto.AcmeCertDTO{}
+	for _, c := range res.Certs {
+		byDomain[c.Domain] = c
+		if strings.Contains(c.ReloadCmd, "should-never-leak") {
+			t.Fatal("credential leaked into DTO")
+		}
+	}
+	linked := byDomain["example.com"]
+	if linked.Status != "linked" || !linked.IsECC || linked.SANDomains != "*.example.com" ||
+		linked.KeyLength != "ec-256" || linked.CA != "LetsEncrypt.org" ||
+		linked.CreatedAt != "2026-01-01T00:00:00Z" ||
+		linked.ReloadCmd != "systemctl reload nginx; systemctl restart xray" ||
+		linked.CertDir != dir || linked.NextRenewAt == nil || linked.NextRenewAt.Unix() != 1893456000 {
+		t.Fatalf("scan linked row: %+v", linked)
+	}
+	orphan := byDomain["orphan.example.com"]
+	if orphan.Status != "acme_only" || orphan.IsECC || orphan.CA != "ZeroSSL.com" || orphan.KeyLength != "2048" {
+		t.Fatalf("scan orphan row: %+v", orphan)
+	}
+	if byDomain["manual.example.com"].Status != "panel_only" {
+		t.Fatalf("panel-only row: %+v", byDomain["manual.example.com"])
+	}
+	if _, ok := byDomain["gone.example.com"]; ok {
+		t.Fatal("removed entry must not reappear via scan")
+	}
+
+	// Scan itself impossible (cert-home gone): hard failure warning, and
+	// panel-only rows still list.
+	cfg.Nginx.CertDir = filepath.Join(tmpDir, "no-such-dir")
+	res, err = svc.ListAcmeCerts(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "本地扫描证书目录也失败") {
+		t.Fatalf("hard-failure warning: %v", res.Warnings)
+	}
+	for _, c := range res.Certs {
+		if c.Status != "panel_only" {
+			t.Fatalf("only panel-only rows expected, got %+v", c)
+		}
 	}
 }
