@@ -458,3 +458,48 @@ func TestAcmeCertListLocalScanFallback(t *testing.T) {
 		}
 	}
 }
+
+// acme.sh stores Le_ReloadCmd as __ACME_BASE64__START_<b64>__ACME_BASE64__END_
+// (field report v0.3.10: the marked string was shown undecoded). Bare
+// base64 also decodes; plaintext and corrupt values pass through unchanged.
+func TestAcmeReloadCmdBase64Forms(t *testing.T) {
+	db, cfg, _ := setupTestEnv(t)
+	svc := service.NewDomainService(db, cfg)
+	cases := map[string]struct{ stored, want string }{
+		"marked.example.com": {
+			"__ACME_BASE64__START_L3Vzci9sb2NhbC9iaW4vcmVsb2FkLXNlcnZpY2VzLnNo__ACME_BASE64__END_",
+			"/usr/local/bin/reload-services.sh",
+		},
+		"bare.example.com": {
+			base64.StdEncoding.EncodeToString([]byte("systemctl reload nginx")),
+			"systemctl reload nginx",
+		},
+		"plain.example.com": {
+			"/usr/local/bin/reload-services.sh",
+			"/usr/local/bin/reload-services.sh",
+		},
+		"broken.example.com": {
+			"__ACME_BASE64__START_!!!not-base64!!!__ACME_BASE64__END_",
+			"__ACME_BASE64__START_!!!not-base64!!!__ACME_BASE64__END_",
+		},
+	}
+	for domain, c := range cases {
+		writeAcmeConfFixture(t, cfg.Nginx.CertDir, domain, true, map[string]string{
+			"Le_ReloadCmd": c.stored,
+		})
+	}
+	svc.SetAcmeRunner(&fakeAcmeRunner{certDir: cfg.Nginx.CertDir, listFail: true})
+	res, err := svc.ListAcmeCerts(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDomain := map[string]string{}
+	for _, c := range res.Certs {
+		byDomain[c.Domain] = c.ReloadCmd
+	}
+	for domain, c := range cases {
+		if byDomain[domain] != c.want {
+			t.Fatalf("%s reload: got %q want %q", domain, byDomain[domain], c.want)
+		}
+	}
+}

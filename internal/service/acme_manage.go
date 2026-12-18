@@ -300,14 +300,35 @@ func readAcmeDomainConf(path string) map[string]string {
 		}
 		val := strings.TrimSpace(line[eq+1:])
 		val = strings.Trim(val, "'\"")
-		if key == "Le_ReloadCmd" && val != "" {
-			if decoded, err := base64.StdEncoding.DecodeString(val); err == nil {
-				val = string(decoded)
-			}
+		if acmeBase64ConfKeys[key] && val != "" {
+			val = decodeAcmeBase64ConfValue(val)
 		}
 		out[key] = val
 	}
 	return out
+}
+
+// acmeBase64ConfKeys are the domain-conf keys acme.sh stores base64-encoded
+// (its _BASE64_ENCODED_CFGS). Only Le_ReloadCmd is whitelisted for display
+// today; the rest are listed so a future whitelist addition decodes too.
+var acmeBase64ConfKeys = map[string]bool{
+	"Le_ReloadCmd": true, "Le_PreHook": true, "Le_PostHook": true,
+	"Le_RenewHook": true, "Le_Preferred_Chain": true,
+}
+
+// decodeAcmeBase64ConfValue unwraps acme.sh's marked base64 storage form
+// (__ACME_BASE64__START_<b64>__ACME_BASE64__END_) and also accepts a bare
+// base64 value. Anything that does not decode is returned unchanged so a
+// plaintext or corrupt value is shown as-is instead of being swallowed.
+func decodeAcmeBase64ConfValue(val string) string {
+	inner := strings.Trim(val, "'\"")
+	inner = strings.TrimPrefix(inner, "__ACME_BASE64__START_")
+	inner = strings.TrimSuffix(inner, "__ACME_BASE64__END_")
+	inner = strings.Trim(inner, "'\"")
+	if decoded, err := base64.StdEncoding.DecodeString(inner); err == nil {
+		return string(decoded)
+	}
+	return val
 }
 
 // acmeCertDirFor locates a domain's directory inside cert-home.
