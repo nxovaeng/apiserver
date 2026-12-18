@@ -92,6 +92,12 @@ install_dependencies() {
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq curl wget unzip tar nginx sqlite3 ca-certificates openssl cron socat
+            # stream SNI 分流（front_mode=stream）需要 stream + ssl_preread 模块，
+            # Debian/Ubuntu 在单独的 libnginx-mod-stream 包里。单独尝试安装：
+            # 包不可用/源异常时只警告，不拖垮上面的基础依赖事务与整体安装。
+            if ! apt-get install -y -qq libnginx-mod-stream; then
+                warn "libnginx-mod-stream 安装失败，stream 模式 SNI 分流将不可用（http 模式不受影响）；可稍后手动执行: sudo apt install libnginx-mod-stream"
+            fi
             ;;
         centos|rhel|rocky|almalinux|fedora)
             if command -v dnf &>/dev/null; then
@@ -99,12 +105,15 @@ install_dependencies() {
             else
                 yum install -y -q curl wget unzip tar nginx sqlite ca-certificates openssl crontabs socat
             fi
+            warn "请确认 nginx 带 stream + ssl_preread 模块（nginx -V 含 --with-stream 与 --with-stream_ssl_preread_module，或已 load_module 加载），否则 stream 模式 SNI 分流不可用（http 模式不受影响）"
             ;;
         alpine)
             apk add --no-cache curl wget unzip tar nginx sqlite ca-certificates openssl bash socat
+            warn "请确认 nginx 带 stream + ssl_preread 模块（nginx -V 含 --with-stream 与 --with-stream_ssl_preread_module，或已 load_module 加载），否则 stream 模式 SNI 分流不可用（http 模式不受影响）"
             ;;
         *)
             warn "未自动识别的包管理器 (${OS})，请确保已安装 curl, unzip, nginx, sqlite3, cron, socat"
+            warn "请确认 nginx 带 stream + ssl_preread 模块（nginx -V 含 --with-stream 与 --with-stream_ssl_preread_module，或已 load_module 加载），否则 stream 模式 SNI 分流不可用（http 模式不受影响）"
             ;;
     esac
     success "基础依赖检查完成"
@@ -257,8 +266,86 @@ update_geo() {
     success "GeoData 更新完成"
 }
 
+# nginx stream + ssl_preread 能力检测（与面板预检 internal/nginx/modules.go
+# 同口径的简化版）：静态编入看 nginx -V 的 --with-stream /
+# --with-stream_ssl_preread_module（不带 =dynamic）；动态模块还要有
+# load_module 证据（主配置或 modules-enabled/*.conf）才算生效，只有
+# .so 文件存在算"已编译未加载"。返回 0=可用 1=无任何证据 2=有证据但未加载/不完整。
+nginx_stream_state() {
+    command -v nginx &>/dev/null || return 1
+    local ver
+    ver="$(nginx -V 2>&1 || true)"
+
+    local stream_static=0 stream_dynamic=0 preread_static=0 preread_dynamic=0
+    # 用空格边界匹配完整参数，避免 --with-stream_ssl_preread_module
+    # 被误当 --with-stream、=dynamic 被误当静态编入。
+    # 换行/制表归一为空格，保证末尾参数也能被空格边界匹配
+    local padded=" $(printf '%s' "${ver}" | tr '\n\t' '  ') "
+    # 显式禁用直接判无能力
+    if [[ "${padded}" == *" --without-stream "* || "${padded}" == *" --without-stream_ssl_preread_module "* ]]; then
+        return 1
+    fi
+    [[ "${padded}" == *" --with-stream "* ]] && stream_static=1
+    [[ "${padded}" == *" --with-stream=dynamic "* ]] && stream_dynamic=1
+    [[ "${padded}" == *" --with-stream_ssl_preread_module "* ]] && preread_static=1
+    [[ "${padded}" == *" --with-stream_ssl_preread_module=dynamic "* ]] && preread_dynamic=1
+    # ssl_preread 静态编入蕴含 stream 本体已编入
+    if [[ ${preread_static} -eq 1 && ${stream_static} -eq 0 && ${stream_dynamic} -eq 0 ]]; then
+        stream_static=1
+    fi
+
+    # load_module 证据：主配置 + modules-enabled（Debian/Ubuntu 启用方式）
+    local load_stream=0 load_preread=0 f
+    for f in "${NGINX_MAIN_CONFIG}" /etc/nginx/modules-enabled/*.conf; do
+        [[ -f "${f}" ]] || continue
+        grep -Eq '^[[:space:]]*load_module[[:space:]]+[^;]*ngx_stream_module\.so' "${f}" 2>/dev/null && load_stream=1
+        grep -Eq '^[[:space:]]*load_module[[:space:]]+[^;]*ngx_stream_ssl_preread_module\.so' "${f}" 2>/dev/null && load_preread=1
+    done
+
+    # 动态模块文件证据（已编译但未必已加载）
+    local so_stream=0 so_preread=0 d
+    for d in /usr/lib/nginx/modules /usr/lib64/nginx/modules /etc/nginx/modules; do
+        [[ -f "${d}/ngx_stream_module.so" ]] && so_stream=1
+        [[ -f "${d}/ngx_stream_ssl_preread_module.so" ]] && so_preread=1
+    done
+
+    local stream_ok=0 preread_ok=0
+    if [[ ${stream_static} -eq 1 ]] || { [[ ${stream_dynamic} -eq 1 || ${so_stream} -eq 1 ]] && [[ ${load_stream} -eq 1 ]]; }; then
+        stream_ok=1
+    fi
+    if [[ ${preread_static} -eq 1 ]] || { [[ ${preread_dynamic} -eq 1 || ${so_preread} -eq 1 ]] && [[ ${load_preread} -eq 1 ]]; }; then
+        preread_ok=1
+    fi
+    if [[ ${stream_ok} -eq 1 && ${preread_ok} -eq 1 ]]; then
+        return 0
+    fi
+
+    # 任一证据（编译参数 / .so / load_module）都没有才算完全缺失；
+    # 有证据但未加载或缺 ssl_preread 单独报，避免误报"没装"。
+    if [[ ${stream_static} -eq 0 && ${stream_dynamic} -eq 0 && ${preread_static} -eq 0 && ${preread_dynamic} -eq 0 \
+          && ${so_stream} -eq 0 && ${so_preread} -eq 0 && ${load_stream} -eq 0 && ${load_preread} -eq 0 ]]; then
+        return 1
+    fi
+    return 2
+}
+
 prepare_nginx() {
     mkdir -p "${NGINX_CONF_DIR}" "${NGINX_STREAM_DIR}"
+    local stream_state=0
+    nginx_stream_state || stream_state=$?
+    if [[ ${stream_state} -ne 0 ]]; then
+        local stream_fix="请安装带 stream + ssl_preread 的 nginx（自编译加 --with-stream --with-stream_ssl_preread_module）"
+        case "${OS:-}" in
+            ubuntu|debian)
+                stream_fix="请执行: sudo apt install libnginx-mod-stream，并确认 /etc/nginx/modules-enabled/ 下 stream 模块已启用"
+                ;;
+        esac
+        if [[ ${stream_state} -eq 1 ]]; then
+            warn "未检测到 nginx stream + ssl_preread 模块，stream 模式 SNI 分流不可用（http 模式不受影响）；${stream_fix}"
+        else
+            warn "nginx stream 模块已编译但未完整加载（或缺 ssl_preread），stream 模式 SNI 分流不可用（http 模式不受影响）；${stream_fix}，或在主配置顶层 load_module 加载 ngx_stream_module.so 与 ngx_stream_ssl_preread_module.so"
+        fi
+    fi
     if [[ -f "${NGINX_MAIN_CONFIG}" ]] && ! grep -q "${NGINX_STREAM_DIR}" "${NGINX_MAIN_CONFIG}"; then
         warn "${NGINX_MAIN_CONFIG} 中未检测到 stream include ${NGINX_STREAM_DIR}/*.conf，stream SNI 路由不会生效；可在桌面端「预览并修复 nginx.conf」一键修复"
     fi
@@ -521,6 +608,8 @@ cmd_install() {
         echo "  - 桌面端连接方式: 使用 SSH 隧道 (连接本机 sshd 后经 direct-tcpip 转发至 ${DEFAULT_LISTEN}) + 上方 xrp_... API Token"
         echo "  - 若无法连接，请确认已配置 SSH 公钥/密码登录且 sshd 开启 AllowTcpForwarding yes"
         echo "  - 常用命令: ${BINARY_PATH} token list | create | revoke"
+        echo "  - 无法访问 / Token 丢失时，SSH 登录本机执行: sudo ${BINARY_PATH} token create --name recovery"
+        echo "    新 Token 明文只显示一次，请立即保存；旧 Token 不会自动吊销，用 token list 查看、token revoke --id <id> 吊销"
     else
         error "服务启动失败，请检查日志: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
         exit 1

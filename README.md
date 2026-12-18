@@ -111,10 +111,23 @@ xray-panel-server version
    - 将桌面端私钥对应的公钥写入服务端对应用户的 `~/.ssh/authorized_keys`（或确认开启 `PasswordAuthentication yes`）。
    - 确保桌面端 Profile 中的 **远端监听地址:端口** 与服务端 `config.yaml` 的 `server.listen`（默认 `127.0.0.1:8082`）一致，并填入 `install.sh` 或 `xray-panel-server token create` 生成的 `xrp_...` Token。
 
+## 无法访问 / Token 丢失恢复
+
+桌面端连不上、Token 丢失或被吊销时，只要还能 SSH 登录服务器，就能在本机命令行新建 Token，不需要重装：
+
+```bash
+sudo /usr/local/bin/xray-panel-server token create --name recovery
+```
+
+- 配置文件自动查找（`conf/config.yaml` 或 `/opt/xray-panel/config.yaml`），一般不用带 `--config`；非默认位置才加 `--config <路径>`。
+- 新 Token 明文**只显示一次**，请立即保存并填回桌面端 Profile；默认永久有效，限时加 `--days <天数>`。
+- 新建**不会自动吊销旧 Token**：确认新 Token 可用后，用 `token list` 查看、`token revoke --id <id>` 吊销旧的（同加 `sudo` 与二进制全路径）。
+- 若连 SSH 也无法登录，则只能走云厂商控制台/VNC 等带外通道，本程序没有其他后门。
+
 ## Nginx 与共用 443 端口说明
 
 1. **当前生成机制（stream SNI 模式）**：[`internal/nginx`](internal/nginx/templates.go) 在 `stream_dir` 生成**单个** `xray-panel-stream.conf`：`map $ssl_preread_server_name` 按 SNI 分流，节点域名直通 Xray 的 `127.0.0.1:<port>`（Xray 自己终结 TLS，见下），面板 / 订阅 / API / 测速域名转到内网 HTTP `127.0.0.1:8443`。面板里加一个入站，Apply 时自动重生成这一个文件，**不用手改 `nginx.conf`**。
-   - **前置要求**：Nginx 须带 `--with-stream` 与 `--with-stream_ssl_preread_module`（Debian/Ubuntu 装 `nginx-full` 即有，`nginx -V` 核对）；主 `nginx.conf`（`nginx.main_config`，默认 `/etc/nginx/nginx.conf`）顶层须有 `stream { include /etc/nginx/stream.d/*.conf; }`，否则 stream 文件不会被加载。缺失时启用订阅/API 反代的响应会带警告，并指向桌面端「预览并修复 nginx.conf」：后端接口 `GET /api/v1/nginx/stream-include`（状态 `ready|missing|conflict|unknown`）、`GET .../preview`（只预览 diff 不写文件）、`POST .../apply`（幂等写入受管标记块 `# BEGIN/END xray-panel managed stream`，或往现有 `stream` 块插带标记的 include 行；改前备份 `<main_config>.bak.<时间戳>`，同目录临时文件 `nginx -t -c` 校验通过后原子替换并 reload，校验失败回滚不改原文件）。手动写了等价 include 视为已就绪不重复写；主配置里已有 `http` server 或非受管 `stream` server 占用 443 时判定冲突并拒绝自动修改（被 include 的其他文件不扫描，只给警告，靠 `nginx -t` 兜底）。
+   - **前置要求**：Nginx 须带 `--with-stream` 与 `--with-stream_ssl_preread_module`（Debian/Ubuntu 执行 `sudo apt install libnginx-mod-stream`，`install.sh` 会尝试自动安装、失败只警告不中断；`nginx -V` 核对，动态模块还须经 `modules-enabled/*.conf` 的 `load_module` 加载）；主 `nginx.conf`（`nginx.main_config`，默认 `/etc/nginx/nginx.conf`）顶层须有 `stream { include /etc/nginx/stream.d/*.conf; }`，否则 stream 文件不会被加载。缺失时启用订阅/API 反代的响应会带警告，并指向桌面端「预览并修复 nginx.conf」：后端接口 `GET /api/v1/nginx/stream-include`（状态 `ready|missing|conflict|unknown`）、`GET .../preview`（只预览 diff 不写文件）、`POST .../apply`（幂等写入受管标记块 `# BEGIN/END xray-panel managed stream`，或往现有 `stream` 块插带标记的 include 行；改前备份 `<main_config>.bak.<时间戳>`，同目录临时文件 `nginx -t -c` 校验通过后原子替换并 reload，校验失败回滚不改原文件）。手动写了等价 include 视为已就绪不重复写；主配置里已有 `http` server 或非受管 `stream` server 占用 443 时判定冲突并拒绝自动修改（被 include 的其他文件不扫描，只给警告，靠 `nginx -t` 兜底）。
    - **Xray 侧**：绑定了域名 + 证书的入站改为 `security: tls`（`serverName` 为该入站域名，ALPN 按传输写死且与订阅一致：xhttp/gRPC 为 `h2`，ws 为 `http/1.1`；`type=cdn` 的域名还会生成 `sockopt.trustedXForwardedFor=[CF-Connecting-IP]` 取真实 IP），监听恒为 TCP `127.0.0.1:<port>`（端口 0/随机自动分配，手动端口与已有入站及 `api_port` 查重复）。没有域名的入站同为回环 TCP（`security: none`，经隧道/本地反代接入）。WireGuard 入站监听 `::` 双栈 UDP。
 2. **与现有站点共用 443**：`stream` 占了 443，任何 `http` server 都不能再 `listen 443`，只能走内网 `8443` 再由 stream 转发。
    - **节点域名与订阅 / API / 测速域名必须不同**：一个 SNI 只能去一个地方，同名会在 Apply 时报错。订阅与 API 可以共用一个域名（都去 `8443`，在同一个文件里合并）。
