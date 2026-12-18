@@ -585,6 +585,8 @@ type UploadCertRequest struct {
 }
 
 type IssueCertRequest struct {
+	AccountID       string `json:"account_id"` // empty = default acme account
+	ReloadCmd       string `json:"reload_cmd"` // empty = reload nginx + restart xray preset
 	Domain          string `json:"domain" binding:"required"`
 	IncludeWildcard bool   `json:"include_wildcard"`
 	Type            string `json:"type"`
@@ -602,10 +604,97 @@ type IssueCertRequest struct {
 
 type IssueCertResponse struct {
 	Domain         DomainDTO `json:"domain"`
+	AccountID      string    `json:"account_id"`
 	Provider       string    `json:"provider"`
 	CAServer       string    `json:"ca_server"`
 	ReusedExisting bool      `json:"reused_existing"`
 	Output         string    `json:"output"`
+	Warnings       []string  `json:"warnings"`
+}
+
+// ===== ACME account / certificate management =====
+
+// AcmeAccountDTO is one acme.sh account profile. No DNS credentials:
+// those stay in the account's acme.sh account.conf only.
+type AcmeAccountDTO struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Slug       string    `json:"slug"`
+	CAServer   string    `json:"ca_server"`
+	Email      string    `json:"email"`
+	IsDefault  bool      `json:"is_default"`
+	CertCount  int       `json:"cert_count"`
+	ConfigHome string    `json:"config_home"`
+	CertHome   string    `json:"cert_home"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type AcmeAccountListResponse struct {
+	Accounts []AcmeAccountDTO `json:"accounts"`
+}
+
+type CreateAcmeAccountRequest struct {
+	Name     string `json:"name" binding:"required"`
+	Slug     string `json:"slug"` // empty = derive from name; [a-z0-9][a-z0-9-]*
+	CAServer string `json:"ca_server"`
+	Email    string `json:"email"`
+}
+
+// AcmeCertDTO is one row of the acme management list: an acme.sh renewal
+// entry, a panel Domain record, or both merged.
+type AcmeCertDTO struct {
+	AccountID      string     `json:"account_id"`
+	Domain         string     `json:"domain"` // main domain (no *. prefix)
+	SANDomains     string     `json:"san_domains"`
+	KeyLength      string     `json:"key_length"`
+	IsECC          bool       `json:"is_ecc"`
+	CA             string     `json:"ca"`
+	CreatedAt      string     `json:"created_at"`
+	NextRenewAt    *time.Time `json:"next_renew_at"`
+	ReloadCmd      string     `json:"reload_cmd"`
+	RealCertPath   string     `json:"real_cert_path"`
+	RealKeyPath    string     `json:"real_key_path"`
+	RealFullChain  string     `json:"real_fullchain_path"`
+	CertDir        string     `json:"cert_dir"`
+	Status         string     `json:"status"` // linked | acme_only | panel_only
+	PanelDomainID  string     `json:"panel_domain_id"`
+	PanelDomain    string     `json:"panel_domain"`
+	CertExpiryDate *time.Time `json:"cert_expiry_date"`
+	DaysToExpiry   *int       `json:"days_to_expiry"`
+}
+
+type AcmeCertListResponse struct {
+	Account  AcmeAccountDTO `json:"account"`
+	Certs    []AcmeCertDTO  `json:"certs"`
+	Warnings []string       `json:"warnings"`
+}
+
+type RemoveAcmeCertRequest struct {
+	AccountID         string `json:"account_id"`
+	Domain            string `json:"domain" binding:"required"`
+	DeletePanelRecord bool   `json:"delete_panel_record"`
+	DeleteFiles       bool   `json:"delete_files"`
+}
+
+type RemoveAcmeCertResponse struct {
+	Domain             string `json:"domain"`
+	Removed            bool   `json:"removed"`
+	PanelRecordDeleted bool   `json:"panel_record_deleted"`
+	FilesDeleted       bool   `json:"files_deleted"`
+	Output             string `json:"output"`
+}
+
+type UpdateAcmeReloadCmdRequest struct {
+	AccountID string `json:"account_id"`
+	Domain    string `json:"domain" binding:"required"`
+	ReloadCmd string `json:"reload_cmd"`
+}
+
+type UpdateAcmeReloadCmdResponse struct {
+	Domain    string `json:"domain"`
+	ReloadCmd string `json:"reload_cmd"`
+	Output    string `json:"output"`
 }
 
 // ===== WireGuard =====

@@ -53,6 +53,7 @@ func Migrate(db *gorm.DB) error {
 		&models.AuditLog{},
 		&models.User{},
 		&models.Domain{},
+		&models.AcmeAccount{},
 		&models.Inbound{},
 		&models.InboundEndpoint{},
 		&models.Outbound{},

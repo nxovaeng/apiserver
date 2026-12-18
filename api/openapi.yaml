@@ -966,6 +966,127 @@ paths:
         "500":
           $ref: "#/components/responses/SystemCommandFailed"
 
+  /api/v1/domains/acme/accounts:
+    get:
+      tags: [Domains]
+      summary: List acme.sh account profiles (default + extra config-homes)
+      operationId: listAcmeAccounts
+      responses:
+        "200":
+          description: Account list with certificate counts
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Domains]
+      summary: Create an acme.sh account profile (own config-home/cert-home under cert_dir/accounts/<slug>)
+      operationId: createAcmeAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                slug: { type: string, description: "[a-z0-9][a-z0-9-]*, derived from name when empty" }
+                ca_server: { type: string, enum: [letsencrypt, zerossl] }
+                email: { type: string }
+      responses:
+        "201":
+          description: Created account
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Slug already exists
+
+  /api/v1/domains/acme/accounts/{id}:
+    delete:
+      tags: [Domains]
+      summary: Delete an acme account (refused for default or while certificates remain)
+      operationId: deleteAcmeAccount
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Account still has certificates
+
+  /api/v1/domains/acme/certs:
+    get:
+      tags: [Domains]
+      summary: List acme.sh renewal entries merged with panel domain records
+      operationId: listAcmeCerts
+      parameters:
+        - name: account_id
+          in: query
+          required: false
+          schema: { type: string }
+          description: Account ID or slug; empty = default account
+      responses:
+        "200":
+          description: Cert rows with linked/acme_only/panel_only status, reload command and expiry
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/domains/acme/remove:
+    post:
+      tags: [Domains]
+      summary: Remove a domain from acme.sh renewal (acme.sh --remove; cert files kept unless delete_files)
+      operationId: removeAcmeCert
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domain]
+              properties:
+                account_id: { type: string }
+                domain: { type: string }
+                delete_panel_record: { type: boolean, description: "Also delete the panel Domain record; refused while referenced" }
+                delete_files: { type: boolean, description: "Also delete cert files inside the account cert-home" }
+      responses:
+        "200":
+          description: Removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Panel record still referenced
+
+  /api/v1/domains/acme/reload-cmd:
+    post:
+      tags: [Domains]
+      summary: Set a certificate renewal reload command via acme.sh --install-cert (runs it once immediately)
+      operationId: updateAcmeReloadCmd
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domain, reload_cmd]
+              properties:
+                account_id: { type: string }
+                domain: { type: string }
+                reload_cmd: { type: string }
+      responses:
+        "200":
+          description: Saved
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/v1/domains/{id}:
     get:
       tags: [Domains]
@@ -3870,6 +3991,12 @@ components:
       type: object
       required: [domain, provider]
       properties:
+        account_id:
+          type: string
+          description: ACME account ID/slug; empty = default account
+        reload_cmd:
+          type: string
+          description: Renewal reload command; empty = reload nginx + restart xray preset
         domain:
           type: string
         include_wildcard:

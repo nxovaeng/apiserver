@@ -289,3 +289,51 @@ func TestResolveHomeEnv(t *testing.T) {
 		t.Fatalf("HOME must never fall back to /tmp, got %q", got)
 	}
 }
+
+func TestExecAcmeRunnerAccountDirs(t *testing.T) {
+	certDir := filepath.Join(t.TempDir(), "acme")
+	if err := os.MkdirAll(filepath.Join(certDir, "dnsapi"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\necho \"ARGS=$*|LE_WORKING_DIR=$LE_WORKING_DIR|LE_CONFIG_HOME=$LE_CONFIG_HOME\"\n"
+	if err := os.WriteFile(filepath.Join(certDir, "acme.sh"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	runner := &execAcmeRunner{
+		certDirFn:        func() string { return certDir },
+		skipSystemLookup: true,
+	}
+
+	// Default account: historical args, no --config-home.
+	out, code, err := runner.Run(context.Background(), []string{"--list", "--raw"}, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("default run: code=%d err=%v out=%s", code, err, out)
+	}
+	if strings.Contains(out, "--config-home") || !strings.Contains(out, "LE_CONFIG_HOME="+certDir) {
+		t.Fatalf("default account args/env changed: %s", out)
+	}
+
+	// Extra account: --config-home/--cert-home point at the account dir,
+	// LE_WORKING_DIR stays the binary home.
+	acctDir := filepath.Join(certDir, "accounts", "cf2")
+	out, code, err = runner.RunAccount(context.Background(),
+		AcmeAccountDirs{ConfigHome: acctDir, CertHome: acctDir},
+		[]string{"--list", "--raw"}, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("account run: code=%d err=%v out=%s", code, err, out)
+	}
+	for _, want := range []string{
+		"--home " + certDir,
+		"--config-home " + acctDir,
+		"--cert-home " + acctDir,
+		"LE_WORKING_DIR=" + certDir,
+		"LE_CONFIG_HOME=" + acctDir,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("account run missing %q: %s", want, out)
+		}
+	}
+	if info, err := os.Stat(acctDir); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("account dir should be created 0700: %v %v", info, err)
+	}
+}

@@ -622,6 +622,81 @@ func (h *Handler) IssueDomainCert(c *gin.Context) {
 	respondOK(c, res)
 }
 
+// ListAcmeAccounts handles GET /api/v1/domains/acme/accounts.
+func (h *Handler) ListAcmeAccounts(c *gin.Context) {
+	res, err := h.Domains.ListAcmeAccounts()
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// CreateAcmeAccount handles POST /api/v1/domains/acme/accounts.
+func (h *Handler) CreateAcmeAccount(c *gin.Context) {
+	var req dto.CreateAcmeAccountRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondError(c, http.StatusBadRequest, dto.ErrValidation, "Invalid request: "+err.Error(), nil)
+		return
+	}
+	res, err := h.Domains.CreateAcmeAccount(req)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondCreated(c, res)
+}
+
+// DeleteAcmeAccount handles DELETE /api/v1/domains/acme/accounts/:id.
+func (h *Handler) DeleteAcmeAccount(c *gin.Context) {
+	res, err := h.Domains.DeleteAcmeAccount(c.Param("id"))
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// ListAcmeCerts handles GET /api/v1/domains/acme/certs?account_id=.
+func (h *Handler) ListAcmeCerts(c *gin.Context) {
+	res, err := h.Domains.ListAcmeCerts(c.Request.Context(), c.Query("account_id"))
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// RemoveAcmeCert handles POST /api/v1/domains/acme/remove.
+func (h *Handler) RemoveAcmeCert(c *gin.Context) {
+	var req dto.RemoveAcmeCertRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondError(c, http.StatusBadRequest, dto.ErrValidation, "Invalid request: "+err.Error(), nil)
+		return
+	}
+	res, err := h.Domains.RemoveAcmeCert(c.Request.Context(), req)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
+// UpdateAcmeReloadCmd handles POST /api/v1/domains/acme/reload-cmd.
+func (h *Handler) UpdateAcmeReloadCmd(c *gin.Context) {
+	var req dto.UpdateAcmeReloadCmdRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondError(c, http.StatusBadRequest, dto.ErrValidation, "Invalid request: "+err.Error(), nil)
+		return
+	}
+	res, err := h.Domains.UpdateAcmeReloadCmd(c.Request.Context(), req)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	respondOK(c, res)
+}
+
 // GetWGStatus handles GET /api/v1/wireguard/status.
 func (h *Handler) GetWGStatus(c *gin.Context) {
 	res, err := h.WireGuard.GetStatus()

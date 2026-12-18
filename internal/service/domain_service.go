@@ -31,9 +31,22 @@ import (
 
 var domainRegex = regexp.MustCompile(`^(\*\.)?([a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
 
+// AcmeAccountDirs locates one acme account profile on disk. The default
+// account (IsDefault) keeps the historical layout: config-home is the
+// acme.sh home itself and cert-home is nginx.cert_dir. Extra accounts get
+// their own directory as both config-home and cert-home, so their
+// account.conf (DNS credentials, ACME account key) never collides with
+// another account's.
+type AcmeAccountDirs struct {
+	IsDefault  bool
+	ConfigHome string // empty for default (runner resolves the acme home)
+	CertHome   string // empty for default (runner resolves cert_dir)
+}
+
 // AcmeRunner executes acme.sh commands with isolated environment credentials.
 type AcmeRunner interface {
 	Run(ctx context.Context, args []string, extraEnv []string) (output string, exitCode int, err error)
+	RunAccount(ctx context.Context, acct AcmeAccountDirs, args []string, extraEnv []string) (output string, exitCode int, err error)
 }
 
 // DomainService manages domains and TLS/ACME certificate discovery, upload, and issuance.
@@ -41,6 +54,9 @@ type DomainService struct {
 	db         *gorm.DB
 	cfg        *config.Config
 	acmeRunner AcmeRunner
+	// Injectable for tests; nil means real crontab(1) access.
+	crontabListFn    func() (string, error)
+	crontabInstallFn func(content string) error
 }
 
 func NewDomainService(db *gorm.DB, cfg *config.Config) *DomainService {
@@ -74,6 +90,12 @@ func (s *DomainService) SetAcmeRunner(runner AcmeRunner) {
 	if runner != nil {
 		s.acmeRunner = runner
 	}
+}
+
+// SetCrontabFuncs injects crontab access (for testing).
+func (s *DomainService) SetCrontabFuncs(list func() (string, error), install func(string) error) {
+	s.crontabListFn = list
+	s.crontabInstallFn = install
 }
 
 func (s *DomainService) List(p dto.Pagination) (*dto.DomainListResponse, error) {
@@ -395,7 +417,15 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 		return nil, NewValidationError("不支持的 DNS 服务商，当前支持: cf (Cloudflare), luadns")
 	}
 
+	account, acctDirs, err := s.resolveAcmeAccount(req.AccountID)
+	if err != nil {
+		return nil, err
+	}
+
 	caServer := strings.ToLower(strings.TrimSpace(req.CAServer))
+	if caServer == "" {
+		caServer = strings.ToLower(strings.TrimSpace(account.CAServer))
+	}
 	if caServer == "" {
 		caServer = "letsencrypt"
 	}
@@ -403,6 +433,9 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 		return nil, NewValidationError("不支持的 CA 服务商，允许值: letsencrypt, zerossl")
 	}
 	email := strings.TrimSpace(req.Email)
+	if email == "" {
+		email = strings.TrimSpace(account.Email)
+	}
 	if caServer == "zerossl" && email == "" {
 		return nil, NewValidationError("使用 ZeroSSL 申请证书时必须填写邮箱 (email)")
 	}
@@ -416,7 +449,7 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 
 	if email != "" {
 		regArgs := []string{"--register-account", "-m", email, "--server", caServer}
-		regOut, regCode, regErr := s.acmeRunner.Run(ctx, regArgs, extraEnv)
+		regOut, regCode, regErr := s.acmeRunner.RunAccount(ctx, acctDirs, regArgs, extraEnv)
 		if regErr != nil && regCode < 0 {
 			return nil, NewSystemCommandError("ACME 账户初始化失败: "+redactSecrets(regOut, secretsToRedact), regErr)
 		}
@@ -426,20 +459,29 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 	if wantWildcard {
 		issueArgs = append(issueArgs, "-d", "*."+baseDomain)
 	}
-	// Certificate renewal reload: in http front mode nginx holds the
-	// node certificates, so reloading nginx is sufficient. In stream
-	// mode xray holds them and additionally needs an Apply/restart to
-	// pick up a renewed certificate (documented in README).
-	reloadCmd := "systemctl reload nginx"
-	if s.cfg != nil && s.cfg.Nginx.ReloadCmd != "" {
-		reloadCmd = s.cfg.Nginx.ReloadCmd
+	// Certificate renewal reload: in stream front mode xray terminates
+	// TLS itself and never re-reads the certificate, so a renewed cert
+	// only takes effect after an xray restart; in http mode nginx holds
+	// the certs and a reload suffices (the extra restart is harmless).
+	// New issuances therefore default to reload nginx + restart xray.
+	// A custom nginx reload_cmd from config is kept as the first half.
+	reloadCmd := strings.TrimSpace(req.ReloadCmd)
+	if reloadCmd == "" {
+		nginxReload := "systemctl reload nginx"
+		if s.cfg != nil && strings.TrimSpace(s.cfg.Nginx.ReloadCmd) != "" {
+			nginxReload = strings.TrimSpace(s.cfg.Nginx.ReloadCmd)
+		}
+		reloadCmd = nginxReload
+		if !strings.Contains(reloadCmd, "restart xray") {
+			reloadCmd += "; systemctl restart xray"
+		}
 	}
 	issueArgs = append(issueArgs, "--reloadcmd", reloadCmd)
 	if req.Force {
 		issueArgs = append(issueArgs, "--force")
 	}
 
-	output, exitCode, runErr := s.acmeRunner.Run(ctx, issueArgs, extraEnv)
+	output, exitCode, runErr := s.acmeRunner.RunAccount(ctx, acctDirs, issueArgs, extraEnv)
 	cleanOutput := redactSecrets(output, secretsToRedact)
 	reused := false
 
@@ -452,7 +494,7 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 		}
 	}
 
-	certPath, keyPath, ok := resolveIssuedCertPaths(s.certDir(), baseDomain)
+	certPath, keyPath, ok := resolveIssuedCertPaths(acctDirs.CertHome, baseDomain)
 	if !ok {
 		return nil, NewSystemCommandError("证书命令执行完成但未找到签发文件: "+cleanOutput, errors.New("issued cert files missing"))
 	}
@@ -462,12 +504,21 @@ func (s *DomainService) IssueCertificate(ctx context.Context, req dto.IssueCertR
 		return nil, err
 	}
 
+	var warnings []string
+	if !account.IsDefault {
+		if warn := s.ensureAccountCron(ctx, account, acctDirs); warn != "" {
+			warnings = append(warnings, warn)
+		}
+	}
+
 	return &dto.IssueCertResponse{
 		Domain:         *domDTO,
+		AccountID:      account.ID,
 		Provider:       provider,
 		CAServer:       caServer,
 		ReusedExisting: reused,
 		Output:         cleanOutput,
+		Warnings:       warnings,
 	}, nil
 }
 
@@ -573,6 +624,10 @@ type execAcmeRunner struct {
 }
 
 func (r *execAcmeRunner) Run(ctx context.Context, args []string, extraEnv []string) (string, int, error) {
+	return r.RunAccount(ctx, AcmeAccountDirs{IsDefault: true}, args, extraEnv)
+}
+
+func (r *execAcmeRunner) RunAccount(ctx context.Context, acct AcmeAccountDirs, args []string, extraEnv []string) (string, int, error) {
 	certDir := strings.TrimSpace(r.certDirFn())
 	if certDir == "" {
 		certDir = "/root/.acme.sh"
@@ -583,8 +638,23 @@ func (r *execAcmeRunner) Run(ctx context.Context, args []string, extraEnv []stri
 		return err.Error(), -1, err
 	}
 
+	configHome := acmeHome
+	acctCertHome := certDir
+	if !acct.IsDefault {
+		configHome = acct.ConfigHome
+		acctCertHome = acct.CertHome
+		if err := os.MkdirAll(configHome, 0700); err != nil {
+			return err.Error(), -1, err
+		}
+		if err := os.MkdirAll(acctCertHome, 0700); err != nil {
+			return err.Error(), -1, err
+		}
+	}
+
 	fullArgs := []string{"--home", acmeHome}
-	if filepath.Clean(certDir) != filepath.Clean(acmeHome) {
+	if !acct.IsDefault {
+		fullArgs = append(fullArgs, "--config-home", configHome, "--cert-home", acctCertHome)
+	} else if filepath.Clean(certDir) != filepath.Clean(acmeHome) {
 		fullArgs = append(fullArgs, "--cert-home", certDir)
 	}
 	fullArgs = append(fullArgs, args...)
@@ -593,9 +663,10 @@ func (r *execAcmeRunner) Run(ctx context.Context, args []string, extraEnv []stri
 	// Pin the acme.sh working directory explicitly. --home already does
 	// this, but LE_WORKING_DIR/LE_CONFIG_HOME make it independent of $HOME
 	// and of any --home parsing change: account.conf and the account key
-	// must never land in an unexpected home directory.
+	// must never land in an unexpected home directory. LE_WORKING_DIR
+	// stays the binary home; LE_CONFIG_HOME follows the account.
 	env := envWithHome(os.Environ(), resolveHomeEnv(certDir), extraEnv)
-	env = append(env, "LE_WORKING_DIR="+acmeHome, "LE_CONFIG_HOME="+acmeHome)
+	env = append(env, "LE_WORKING_DIR="+acmeHome, "LE_CONFIG_HOME="+configHome)
 	cmd.Env = env
 
 	outBytes, runErr := cmd.CombinedOutput()
@@ -611,6 +682,9 @@ func (r *execAcmeRunner) Run(ctx context.Context, args []string, extraEnv []stri
 	// keys; re-tighten best-effort so a permissive umask never leaves
 	// DNS API credentials world-readable.
 	r.tightenAcmeHome(acmeHome, certDir)
+	if !acct.IsDefault {
+		r.tightenAcmeHome(configHome, acctCertHome)
+	}
 	return output, 0, nil
 }
 

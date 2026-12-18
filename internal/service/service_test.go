@@ -700,19 +700,37 @@ func TestXrayConfigPreviewRedaction(t *testing.T) {
 }
 
 type fakeAcmeRunner struct {
-	certDir string
-	calls   [][]string
-	envs    [][]string
-	fail    bool
-	code    int
-	out     string
+	certDir  string
+	calls    [][]string
+	envs     [][]string
+	accounts []service.AcmeAccountDirs
+	fail     bool
+	code     int
+	out      string
+	// listOut, when set, is returned for --list calls.
+	listOut string
 }
 
 func (f *fakeAcmeRunner) Run(ctx context.Context, args []string, extraEnv []string) (string, int, error) {
+	return f.RunAccount(ctx, service.AcmeAccountDirs{IsDefault: true, CertHome: f.certDir}, args, extraEnv)
+}
+
+func (f *fakeAcmeRunner) RunAccount(ctx context.Context, acct service.AcmeAccountDirs, args []string, extraEnv []string) (string, int, error) {
+	f.accounts = append(f.accounts, acct)
+	certHome := acct.CertHome
+	if certHome == "" {
+		certHome = f.certDir
+	}
 	f.calls = append(f.calls, append([]string{}, args...))
 	f.envs = append(f.envs, append([]string{}, extraEnv...))
 	if f.fail {
 		return f.out, f.code, errors.New("acme failed")
+	}
+	if len(args) > 0 && args[0] == "--list" {
+		return f.listOut, 0, nil
+	}
+	if len(args) > 0 && (args[0] == "--remove" || args[0] == "--install-cert" || args[0] == "--install-cronjob") {
+		return f.out, 0, nil
 	}
 	// Find -d base domain and emit valid self-signed files
 	var baseDomain string
@@ -723,7 +741,7 @@ func (f *fakeAcmeRunner) Run(ctx context.Context, args []string, extraEnv []stri
 		}
 	}
 	if baseDomain != "" && f.code != -99 {
-		eccDir := filepath.Join(f.certDir, baseDomain+"_ecc")
+		eccDir := filepath.Join(certHome, baseDomain+"_ecc")
 		_ = os.MkdirAll(eccDir, 0755)
 		priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		tmpl := &x509.Certificate{
